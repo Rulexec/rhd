@@ -437,6 +437,48 @@ export const McpStatusPayloadSchema = z.object({
   mcp: z.array(McpStatusEntrySchema)
 });
 
+/** Schema id published by rhd_plugin_commands. */
+export const COMMANDS_SCHEMA = 'commands:1';
+
+/**
+ * One step of a command, as published in a commands:1 state's content.
+ */
+export const CommandStateStepSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('chat_tags'),
+    add: z.array(z.string()),
+    remove: z.array(z.string()),
+    description: z.string().optional()
+  }),
+  z.object({
+    type: z.literal('message_tags'),
+    add: z.array(z.string()),
+    remove: z.array(z.string()),
+    description: z.string().optional()
+  }),
+  z.object({
+    type: z.literal('prompt'),
+    role: z.string(),
+    description: z.string().optional()
+  })
+]);
+
+/**
+ * One command entry inside a commands:1 state's content.
+ */
+export const CommandEntrySchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  steps: z.array(CommandStateStepSchema)
+});
+
+/**
+ * Parsed content of a commands:1 state.
+ */
+export const CommandsPayloadSchema = z.object({
+  commands: z.array(CommandEntrySchema)
+});
+
 /** Tool name provided by rhd_plugin_choice (frontend answers its calls). */
 export const CHOICE_TOOL_NAME = 'rhd_choice';
 
@@ -502,4 +544,7 @@ export type PluginStateChangedData = z.infer<typeof PluginStateChangedDataSchema
 export type PluginStateRemovedData = z.infer<typeof PluginStateRemovedDataSchema>;
 export type McpStatusEntry = z.infer<typeof McpStatusEntrySchema>;
 export type McpStatusPayload = z.infer<typeof McpStatusPayloadSchema>;
+export type CommandStateStep = z.infer<typeof CommandStateStepSchema>;
+export type CommandEntry = z.infer<typeof CommandEntrySchema>;
+export type CommandsPayload = z.infer<typeof CommandsPayloadSchema>;
 export type ChoiceToolArgs = z.infer<typeof ChoiceToolArgsSchema>;
