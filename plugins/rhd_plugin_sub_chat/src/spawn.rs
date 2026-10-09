@@ -7,7 +7,7 @@
 //! never answers tool calls; Phase 6 recovery calls this very function.
 
 use rhd_chat_api::{
-    AddQueueMessageParams, CreateChatParams, GetChatParams, GetQueueMessagesParams,
+    AddQueueMessageParams, ChatSummary, CreateChatParams, GetChatParams, GetQueueMessagesParams,
     ListChatsParams, Message, UpdateChatParams,
 };
 use rhd_chat_client::{ChatClient, ClientError};
@@ -148,6 +148,14 @@ pub fn plan_missing_suffix(
     Ok((queue.len()..expected.len()).collect())
 }
 
+/// The subchat to converge on when link-tag matches exist: the lowest chat id
+/// (creation order — the same policy as recovery's link index). `None` → no
+/// match, the caller creates. Pure so the pathological-state policy is
+/// unit-testable in isolation.
+pub fn pick_existing_subchat(matches: &[ChatSummary]) -> Option<&ChatSummary> {
+    matches.iter().min_by_key(|c| c.id)
+}
+
 /// Converge the world to "subchat for `plan` exists, has all starting
 /// messages queued, and is activated (not paused)". Returns the subchat id.
 /// Safe to call any number of times from any crash point; NEVER unpauses
@@ -192,46 +200,57 @@ pub async fn converge_spawn(client: &ChatClient, plan: &SpawnPlan) -> Result<i64
         .filter(|c| c.tags.iter().any(|t| t == &link))
         .collect();
 
-    let (sub_chat_id, sub_chat_tags) = if matches.len() == 1 {
-        let summary = &matches[0];
-        tracing::info!(
-            sub_chat_id = summary.id,
-            tool_call_id = %plan.tool_call_id,
-            "reusing existing subchat for tool call"
-        );
-        (summary.id, summary.tags.clone())
-    } else {
-        if matches.len() > 1 {
-            tracing::warn!(
+    let (sub_chat_id, sub_chat_tags) = match pick_existing_subchat(&matches) {
+        Some(summary) => {
+            if matches.len() > 1 {
+                let ignored: Vec<i64> = matches
+                    .iter()
+                    .map(|c| c.id)
+                    .filter(|id| *id != summary.id)
+                    .collect();
+                tracing::warn!(
+                    tool_call_id = %plan.tool_call_id,
+                    kept_chat_id = summary.id,
+                    ignored_chat_ids = ?ignored,
+                    "multiple chats carry the link tag; converging on the lowest chat id"
+                );
+            }
+            tracing::info!(
+                sub_chat_id = summary.id,
                 tool_call_id = %plan.tool_call_id,
-                matches = matches.len(),
-                "multiple chats carry the link tag; creating a new subchat"
+                "reusing existing subchat for tool call"
             );
+            (summary.id, summary.tags.clone())
         }
-        // NOTE(Phase 6): create races — a live converge and the startup
-        // recovery pass could both observe zero matches and both create.
-        // Tolerable in Phase 3 (recovery does not exist yet); Phase 6
-        // serializes via its single startup pass + answer guards.
-        let mut new_tags = vec![
-            tags::parent_tag(plan.caller_chat_id),
-            tags::root_tag(root),
-            link.clone(),
-        ];
-        new_tags.extend(plan.request.tags.iter().cloned());
-        new_tags.push(tags::PAUSED_TAG.to_string());
-        let created = client
-            .create_chat(CreateChatParams {
-                title: generated_title(&plan.request.messages),
-                tags: new_tags.clone(),
-            })
-            .await
-            .map_err(|e| server_err("step 2 (create subchat)", None, &e))?;
-        tracing::info!(
-            sub_chat_id = created.chat_id,
-            tool_call_id = %plan.tool_call_id,
-            "created paused subchat"
-        );
-        (created.chat_id, new_tags)
+        None => {
+            // NOTE(Phase 6): a live converge and the startup recovery pass
+            // could both observe zero matches and both create — within one
+            // process the AnswerGuards processing claim serializes them.
+            // Duplicates can still arise from two plugin instances racing or
+            // a manual copy of the link tag; converge now resolves that
+            // state by reusing the lowest-id match instead of amplifying it
+            // with yet another create.
+            let mut new_tags = vec![
+                tags::parent_tag(plan.caller_chat_id),
+                tags::root_tag(root),
+                link.clone(),
+            ];
+            new_tags.extend(plan.request.tags.iter().cloned());
+            new_tags.push(tags::PAUSED_TAG.to_string());
+            let created = client
+                .create_chat(CreateChatParams {
+                    title: generated_title(&plan.request.messages),
+                    tags: new_tags.clone(),
+                })
+                .await
+                .map_err(|e| server_err("step 2 (create subchat)", None, &e))?;
+            tracing::info!(
+                sub_chat_id = created.chat_id,
+                tool_call_id = %plan.tool_call_id,
+                "created paused subchat"
+            );
+            (created.chat_id, new_tags)
+        }
     };
 
     // 3–4. While the subchat still carries `paused` (fresh state from the step-2

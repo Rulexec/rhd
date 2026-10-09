@@ -13,8 +13,14 @@ mod common;
 
 use common::sync_spawn::{sync_spawn, wait_monitor_state};
 use common::{
-    add_finished_message, create_chat, drain_queue, settle, setup, tool_answers, wait_for_answers,
+    add_finished_message, create_chat, drain_queue, get_chat, settle, setup, tool_answers,
+    wait_for_answers,
 };
+use rhd_chat_api::{
+    AddQueueMessageParams, CreateChatParams, FunctionCall, GetQueueMessagesParams, ListChatsParams,
+    ToolCall,
+};
+use rhd_plugin_sub_chat::{handler, tags};
 
 /// Plan scenarios 1–3: the sync call parks after spawn; intermediate states
 /// (no messages, last=user) keep it unanswered; the first finished assistant
@@ -77,5 +83,149 @@ async fn sync_spawn_parks_then_completion_answers_verbatim() {
     assert!(
         !env.watcher.watched_ids().await.contains(&chat_b),
         "waiters must be consumed by the drain (take-before-answer)"
+    );
+}
+
+/// Pathological duplicate link tags (two plugin instances racing, or a manual
+/// tag copy): converge must reuse the **lowest-id** chat — the same policy as
+/// recovery's link index — never create a third, complete and activate only
+/// the converged chat's queue, and leave the ignored duplicate untouched
+/// while the sync call parks on the converged chat.
+#[tokio::test]
+async fn duplicate_link_tags_converge_on_lowest_id() {
+    let env = setup().await;
+    let chat_a = create_chat(&env.client, "caller", vec![]).await;
+
+    // Two paused chats share the `tcDup` link tag; only the lower id carries
+    // a correct partial seed queue (the first of the two planned messages).
+    let link = tags::call_tag("tcDup");
+    let dup_tags = |link: &str| {
+        vec![
+            tags::parent_tag(chat_a),
+            tags::root_tag(chat_a),
+            link.to_string(),
+            tags::PAUSED_TAG.to_string(),
+        ]
+    };
+    let low = env
+        .client
+        .create_chat(CreateChatParams {
+            title: "dup low".to_string(),
+            tags: dup_tags(&link),
+        })
+        .await
+        .expect("create low duplicate failed")
+        .chat_id;
+    let high = env
+        .client
+        .create_chat(CreateChatParams {
+            title: "dup high".to_string(),
+            tags: dup_tags(&link),
+        })
+        .await
+        .expect("create high duplicate failed")
+        .chat_id;
+    assert!(
+        low < high,
+        "creation order must give the converging chat the lower id"
+    );
+    env.client
+        .add_queue_message(AddQueueMessageParams {
+            chat_id: low,
+            role: "system".to_string(),
+            content: "ctx".to_string(),
+            tool_call_id: None,
+            reasoning_content: None,
+            tags: vec![],
+            before_message_id: None,
+        })
+        .await
+        .expect("seed partial queue failed");
+
+    // Sync plan matching the partial queue: the system prefix is already
+    // queued, the user suffix is missing.
+    let arguments = r#"{"messages":[{"role":"system","content":"ctx"},{"role":"user","content":"dup task"}]}"#;
+    handler::handle_spawn(
+        env.ctx.clone(),
+        chat_a,
+        ToolCall {
+            id: "tcDup".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "rhd_sub_chat".to_string(),
+                arguments: arguments.to_string(),
+            },
+            tags: vec![],
+        },
+    )
+    .await;
+
+    // No third chat: the link tag still matches exactly the two duplicates.
+    let matches: Vec<_> = env
+        .client
+        .list_chats(ListChatsParams {
+            tags: vec![link.clone()],
+        })
+        .await
+        .expect("listChats failed")
+        .chats
+        .into_iter()
+        .filter(|c| c.tags.contains(&link))
+        .collect();
+    assert_eq!(matches.len(), 2, "converge must not create a third subchat");
+
+    // The lowest-id chat converged: `paused` removed, queue completed in order.
+    let low_chat = get_chat(&env.client, low).await;
+    assert!(
+        !low_chat.chat.tags.iter().any(|t| t == tags::PAUSED_TAG),
+        "the converged duplicate must be activated"
+    );
+    let queue = env
+        .client
+        .get_queue_messages(GetQueueMessagesParams { chat_id: low })
+        .await
+        .expect("getQueueMessages failed")
+        .messages;
+    assert_eq!(queue.len(), 2, "queue must be completed to the full plan");
+    assert_eq!(
+        (queue[0].role.as_str(), queue[0].content.as_str()),
+        ("system", "ctx"),
+        "seed order must be preserved"
+    );
+    assert_eq!(
+        (queue[1].role.as_str(), queue[1].content.as_str()),
+        ("user", "dup task"),
+        "the missing suffix must be appended"
+    );
+
+    // The higher-id duplicate is untouched: still `paused`, queue still empty.
+    let high_chat = get_chat(&env.client, high).await;
+    assert!(
+        high_chat.chat.tags.iter().any(|t| t == tags::PAUSED_TAG),
+        "the ignored duplicate must keep its paused tag"
+    );
+    let high_queue = env
+        .client
+        .get_queue_messages(GetQueueMessagesParams { chat_id: high })
+        .await
+        .expect("getQueueMessages failed")
+        .messages;
+    assert!(
+        high_queue.is_empty(),
+        "the ignored duplicate's queue must stay empty"
+    );
+
+    // The sync call stays parked on the converged chat: unanswered in A and
+    // a waiter registered on the lowest-id subchat.
+    settle().await;
+    assert!(
+        tool_answers(&env.client, chat_a, "tcDup")
+            .await
+            .is_empty(),
+        "the sync call must stay parked"
+    );
+    assert!(
+        env.watcher.watched_ids().await.contains(&low),
+        "the waiter must sit on the converged lowest-id subchat"
     );
 }

@@ -26,6 +26,17 @@ fn queued(id: i64, role: &str, content: &str) -> Message {
     }
 }
 
+fn summary(id: i64, tag_list: &[&str]) -> ChatSummary {
+    ChatSummary {
+        id,
+        title: format!("chat {id}"),
+        created_at: "2026-09-23T00:00:00Z".parse().unwrap(),
+        updated_at: "2026-09-23T00:00:00Z".parse().unwrap(),
+        tags: tag_list.iter().map(|t| t.to_string()).collect(),
+        version: 1,
+    }
+}
+
 // ---- parse_spawn_request ----
 
 #[test]
@@ -209,4 +220,24 @@ fn missing_suffix_rejects_extra_queue_items() {
     let expected = vec![starting("user", "u")];
     let queue = vec![queued(1, "user", "u"), queued(2, "user", "injected")];
     assert_eq!(plan_missing_suffix(&queue, &expected), Err(()));
+}
+
+// ---- pick_existing_subchat ----
+
+#[test]
+fn pick_existing_returns_none_for_no_matches() {
+    assert!(pick_existing_subchat(&[]).is_none());
+}
+
+#[test]
+fn pick_existing_returns_lowest_id_regardless_of_order() {
+    // Feed summaries out of id order; the minimum id must win.
+    let (a, b, c) = (
+        summary(31, &["sub_chat:call:x", "paused"]),
+        summary(7, &["sub_chat:call:x"]),
+        summary(12, &["sub_chat:call:x"]),
+    );
+    let matches = [a, b, c];
+    let picked = pick_existing_subchat(&matches).expect("matches exist");
+    assert_eq!(picked.id, 7);
 }
