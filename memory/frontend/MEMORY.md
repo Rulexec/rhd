@@ -102,6 +102,7 @@ frontend/src/
 │   │   ├── chatApiImpl.ts # API function implementations
 │   │   ├── websocket.ts # WebSocket client
 │   │   └── schemas.ts   # Zod schemas and types
+│   ├── chatTree.ts      # Pure chat-hierarchy helpers (sub-chat parent:/root: tags, tree build/flatten)
 │   └── components/      # Svelte components
 └── App.svelte           # Root component
 ```

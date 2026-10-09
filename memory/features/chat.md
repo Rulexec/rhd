@@ -6,9 +6,15 @@ Persistent conversational interface for direct AI interaction. Users create chat
 ## Frontend UI
 
 ### Chat List
-- Sidebar displays all chats sorted by `updatedAt` DESC
+- Sidebar displays chats hierarchically: sub-chats (see [plugins.md](plugins.md), Sub Chat Plugin) nest under their parent chat via `parent:<id>` tags
+- Roots sorted by max `updatedAt` of their subtree DESC — an active sub-chat bubbles its tree to the top; children within a parent ordered by spawn order (id ASC)
+- Chats without `parent:` tags render flat, sorted by `updatedAt` DESC (unchanged legacy behavior)
+- Roots with children are expandable/collapsible via a chevron (▶/▼); collapsed roots show a child-count badge
+- Expansion defaults are session-based: all trees collapsed on load; when a sub-chat is spawned live, its ancestor chain auto-expands so it appears immediately; a manual expand/collapse always wins over the auto-expand until the next manual action
+- Orphaned sub-chats (deleted parent) group under their root chat (`root:<id>` tag) when it still exists, otherwise render top-level
 - Real-time updates: new chats appear immediately, deleted chats disappear
 - Each chat shows title, relative timestamp ("5m ago", "2h ago"), and up to 2 tags
+- Structural sub-chat tags (`parent:*`, `root:*`, `sub_chat:call:*`) are hidden in the chat list and tag suggestions, but remain visible in the chat header
 - "+ New Chat" button creates chat with auto-generated title (format: `YYYY-MM-DD HH:mm`)
 - "Delete All Chats" button at bottom (hidden when no chats exist)
 - Confirmation modal before deleting all chats (closes on outside click or Escape)
@@ -29,7 +35,7 @@ Persistent conversational interface for direct AI interaction. Users create chat
 
 ### Chat Tag Additions
 - "+" button next to the tags in the chat header opens a tag input dropdown
-- Dropdown contains a text input and tag suggestions aggregated from all existing chats (unique, sorted)
+- Dropdown contains a text input and tag suggestions aggregated from all existing chats (unique, sorted); structural sub-chat tags (`parent:*`, `root:*`, `sub_chat:call:*`) are excluded from suggestions
 - Typing filters the suggestions; already-applied tags are excluded from the list
 - Clicking a suggestion adds that tag; pressing Enter creates a new tag from the typed text; Escape closes the dropdown
 - Added tags appear immediately in the chat header and the chat list (via `chatUpdated` events)
