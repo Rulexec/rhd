@@ -50,7 +50,9 @@ use crate::watcher::{self, Watcher};
 ///    same flows the live handlers use, claims serialized via the shared
 ///    `AnswerGuards`. A failed pass is logged, never fatal (idempotence
 ///    gives the next restart the rest).
-/// 11. Main loop (keep alive)
+/// 11. Keep alive until the connection drops: the watchdog selects on
+///     `ChatClient::wait_closed` and exits on loss (fail-fast — see
+///     `keep_alive_until_closed`)
 pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginError> {
     let templates = Arc::new(Templates::load().map_err(|e| PluginError::Template(e.to_string()))?);
     tracing::info!("Templates loaded");
@@ -227,8 +229,28 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
     }
 
     tracing::info!("Plugin running in event-driven mode");
+    Err(keep_alive_until_closed(&client).await)
+}
+
+/// Keep the plugin alive until the connection drops. Connection loss is
+/// terminal and operator-visible by design (fail-fast): this process exits,
+/// `rhd start` stops the whole child set, and startup recovery re-drives
+/// every unfinished sub-chat call when the set is restarted. There is
+/// deliberately no in-process reconnect.
+///
+/// The select arm fires the moment the connection dies — the 60 s sleep
+/// interval is only a keep-alive artifact and does not delay detection.
+pub async fn keep_alive_until_closed(client: &ChatClient) -> PluginError {
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+            _ = client.wait_closed() => {
+                tracing::error!(
+                    "connection to chat server lost — exiting for operator restart"
+                );
+                return PluginError::ConnectionLost;
+            }
+        }
     }
 }
 
@@ -292,4 +314,6 @@ pub enum PluginError {
     MonitorCreate(String),
     #[error("failed to subscribe: {0}")]
     Subscription(String),
+    #[error("connection to chat server lost")]
+    ConnectionLost,
 }

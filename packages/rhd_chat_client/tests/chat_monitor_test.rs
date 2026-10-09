@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rhd_chat_api::{
-    AddMessageParams, CreateChatParams, DeleteChatParams, RegisterPluginParams, UpdateChatParams,
+    AddMessageParams, CreateChatParams, DeleteChatParams, ListChatsParams, RegisterPluginParams,
+    UpdateChatParams,
 };
-use rhd_chat_client::{ChatClient, ChatMonitor, ChatState};
+use rhd_chat_client::{ChatClient, ChatMonitor, ChatState, ClientError};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -433,5 +434,90 @@ async fn state_change_callback_carries_fresh_tags() {
         has_tag(&last, "t:2"),
         "callback state missing fresh tag t:2 (tags: {:?})",
         last.tags
+    );
+}
+
+/// Accept one WebSocket connection then drop it — a deterministic
+/// server-side connection loss. Returns the bound ws:// URL.
+///
+/// (The chat server's per-connection tasks are detached, so aborting a
+/// real server does NOT close live sockets — a fake peer is the only way
+/// to force a drop on demand.)
+async fn dropping_ws_peer() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // dropping _ws closes the connection
+    });
+    format!("ws://{addr}/")
+}
+
+/// Accept one WebSocket connection and hold it open without ever
+/// responding — requests sent to it stay deterministically pending
+/// forever. Returns the bound ws:// URL.
+///
+/// (A real chat server answers `listChats` within microseconds, so the
+/// response would race the post-`close()` drain inside the read task's
+/// `select!` — a never-responding peer keeps the request in flight until
+/// the drain, which is exactly what the client-initiated-close test
+/// asserts.)
+async fn silent_ws_peer() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Park forever holding the connection open, never answering.
+        std::future::pending::<()>().await
+    });
+    format!("ws://{addr}/")
+}
+
+/// Regression (sub-chats-improvements phase 7): a server-side connection
+/// drop must resolve `wait_closed` — the plugin watchdog selects on it to
+/// exit instead of sleeping forever as a zombie.
+#[tokio::test]
+async fn wait_closed_fires_when_peer_drops() {
+    let url = dropping_ws_peer().await;
+    let client = ChatClient::connect(&url)
+        .await
+        .expect("connect to dropping peer failed");
+
+    timeout(WAIT, client.wait_closed())
+        .await
+        .expect("wait_closed never fired after the peer dropped the connection");
+}
+
+/// Regression (sub-chats-improvements phase 7): `close()` is client-side
+/// connection loss — `wait_closed` resolves AND requests already in
+/// flight fail with `ConnectionClosed` (the read task's every-exit drain).
+#[tokio::test]
+async fn close_is_client_initiated_connection_loss() {
+    let url = silent_ws_peer().await;
+    let client = ChatClient::connect(&url)
+        .await
+        .expect("connect to silent peer failed");
+
+    // `join!` polls its futures in order: the first poll of `list_chats`
+    // synchronously registers the pending request, and only then does the
+    // second future call `close()` — so the request is deterministically
+    // in flight when the read task tears the connection down.
+    let (request_result, closed_result) = tokio::join!(
+        client.list_chats(ListChatsParams { tags: vec![] }),
+        async {
+            client.close();
+            timeout(WAIT, client.wait_closed()).await
+        },
+    );
+
+    closed_result.expect("wait_closed never fired after client.close()");
+
+    let err =
+        request_result.expect_err("in-flight list_chats must fail once close() tears down");
+    assert!(
+        matches!(err, ClientError::ConnectionClosed),
+        "expected ConnectionClosed, got: {err:?}"
     );
 }

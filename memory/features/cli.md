@@ -51,6 +51,13 @@ The RHD CLI provides command-line access to the chat server for manual testing a
 - **Remove plugin**: `rhd plugins remove <plugin_id>`
   - Unregisters a plugin from the server
 
+### Start Services (fail-fast supervisor)
+
+- **Start from config**: `rhd start <config_path>`
+  - Spawns every child defined in the YAML config (name, cmd, args, optional cwd resolved relative to the config file) and supervises them concurrently, forwarding each child's stdout/stderr prefixed with `[name]`
+  - **Fail-fast supervision** (sub-chats-improvements phase 7): the moment *any* child exits — any status, success included — every remaining child is stopped and `rhd start` exits nonzero naming the child that exited. An exited child is exceptional; the operator fixes the cause and restarts the whole set (plugins' startup recovery then re-drives every unfinished sub-chat call). There is deliberately no respawn: partial service limping with periodic restarts is worse than an operator-visible outage
+  - Ctrl+C behavior: all children are stopped, output is drained, exit code 0
+
 ## Manual Testing Workflow
 
 The CLI enables a complete manual testing workflow for plugins:

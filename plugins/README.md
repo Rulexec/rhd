@@ -193,11 +193,25 @@ chat_monitor.on_chat_state_change(move |chat_id, chat_state| {
     }
 }).await;
 
-// Keep the plugin running
+// Keep the plugin running — and EXIT on connection loss (fail-fast).
+// `wait_closed` resolves the moment the connection dies, so the sleep
+// cadence never delays detection. There is deliberately no in-process
+// reconnect: exiting lets `rhd start`'s fail-fast supervisor stop the
+// whole child set, and restarting the set re-runs startup recovery.
 loop {
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+        _ = client.wait_closed() => {
+            tracing::error!("connection to chat server lost — exiting for operator restart");
+            return Err(PluginError::ConnectionLost);
+        }
+    }
 }
 ```
+
+**Why the `wait_closed` fail-fast keep-alive:** a plugin whose WebSocket died is a silent zombie — parked waiters never drain, tool calls are never answered, yet the process still looks healthy to any supervisor. Selecting on `wait_closed` makes the loss operator-visible: `rhd start` stops all remaining children the moment any child exits (any status, success included) and exits nonzero, and a restart re-drives unfinished work through startup recovery. See "Plugins Exit on Connection Loss" in `memory/development.md`.
+
+> **Follow-up note.** `rhd_plugin_sub_chat` adopted this pattern first (sub-chats-improvements phase 7 — `keep_alive_until_closed`). The other plugins still run the bare sleep loop: a chat-server death still exits the whole set via sub_chat's watchdog, but a plugin-specific disconnect (rare) would zombie them. Each adoption is a mechanical copy of the select loop above.
 
 ### Why Event-Driven?
 

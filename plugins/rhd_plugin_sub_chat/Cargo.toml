@@ -25,3 +25,4 @@ rhd_mock_ai_provider = { path = "../../packages/rhd_mock_ai_provider" }
 rhd_plugin_ai_completions = { path = "../rhd_plugin_ai_completions" }
 futures-util = { workspace = true }
 tempfile = "3"
+tokio-tungstenite = { workspace = true }

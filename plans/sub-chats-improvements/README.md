@@ -40,8 +40,9 @@ phase before starting the next.
    start` stops all remaining children when any child exits (any status) and
    exits nonzero. An exited child is exceptional — the operator fixes the
    cause and restarts the whole set; startup recovery re-drives every
-   unfinished sub-chat call. (`rhd start` today has no restart capability —
-   its wait loop is sequential — which phase 7 replaces.)
+   unfinished sub-chat call. (`rhd start` landed as that fail-fast
+   supervisor in phase 7, replacing its old sequential wait loop; restart
+   remains an operator action — deliberately no respawn policy.)
 2. **Issues #5/#7 fixed in `rhd_chat_client`** (the proper source), not worked
    around inside the plugin.
 3. **Minor/cosmetic review items skipped** (in-memory `answered` set growth,

@@ -9,7 +9,7 @@ use exponential_backoff::Backoff;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, warn};
@@ -67,6 +67,11 @@ pub struct ChatClient {
     subscriptions: Arc<Mutex<EventSubscriptions>>,
     /// Connection task handle.
     _connection_task: Arc<JoinHandle<()>>,
+    /// `close()` → read task: stop reading and tear down the connection.
+    shutdown_tx: watch::Sender<bool>,
+    /// Read task → waiters: set to `true` on every read-task exit path;
+    /// `wait_closed()` resolves when it flips (or the sender drops).
+    closed_rx: watch::Receiver<bool>,
 }
 
 impl ChatClient {
@@ -95,6 +100,12 @@ impl ChatClient {
         let pending_requests_read = Arc::clone(&pending_requests);
         let subscriptions_read = Arc::clone(&subscriptions);
 
+        // Connection lifecycle signals: `shutdown_tx` requests a
+        // client-initiated close (`close()`), `closed_tx` marks the
+        // connection ended on every read-task exit path (`wait_closed()`).
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = watch::channel(false);
+
         // Spawn task to forward outgoing messages to WebSocket
         let write_task = tokio::spawn(async move {
             while let Some(msg) = write_rx.recv().await {
@@ -107,32 +118,43 @@ impl ChatClient {
 
         // Spawn task to read incoming messages
         let read_task = tokio::spawn(async move {
-            while let Some(msg) = read.next().await {
-                match msg {
-                    Ok(Message::Text(text)) => {
-                        debug!("Received raw message: {}", text);
-                        Self::handle_incoming_message(
-                            &text,
-                            &pending_requests_read,
-                            &subscriptions_read,
-                        )
-                        .await;
-                    }
-                    Ok(Message::Close(_)) => {
-                        debug!("Connection closed");
-                        break;
-                    }
-                    Ok(_) => {
-                        // Ignore ping, pong, binary, frame
-                    }
-                    Err(e) => {
-                        error!("WebSocket error: {}", e);
-                        break;
-                    }
+            loop {
+                tokio::select! {
+                    // close() requested — stop reading; the cleanup below
+                    // runs on every exit path.
+                    _ = shutdown_rx.changed() => break,
+                    // `StreamExt::next` is cancel-safe (poll-based), so
+                    // re-entering the select loses no messages.
+                    msg = read.next() => match msg {
+                        Some(Ok(Message::Text(text))) => {
+                            debug!("Received raw message: {}", text);
+                            Self::handle_incoming_message(
+                                &text,
+                                &pending_requests_read,
+                                &subscriptions_read,
+                            )
+                            .await;
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            debug!("Connection closed");
+                            break;
+                        }
+                        Some(Ok(_)) => {
+                            // Ignore ping, pong, binary, frame
+                        }
+                        Some(Err(e)) => {
+                            error!("WebSocket error: {}", e);
+                            break;
+                        }
+                        None => break,
+                    },
                 }
             }
 
-            // Connection closed - fail all pending requests
+            // EVERY exit path lands here: mark closed first (wait_closed
+            // waiters may fire before pending requests are drained — fine,
+            // both are terminal), then fail all pending requests.
+            let _ = closed_tx.send(true);
             let mut pending = pending_requests_read.lock().await;
             for (_, sender) in pending.drain() {
                 let _ = sender.send(Err(ClientError::ConnectionClosed));
@@ -149,6 +171,8 @@ impl ChatClient {
             pending_requests,
             subscriptions,
             _connection_task: Arc::new(connection_task),
+            shutdown_tx,
+            closed_rx,
         })
     }
 
@@ -1081,6 +1105,28 @@ impl ChatClient {
     /// It maintains the current state of all chats including messages, queue count, and tags.
     pub async fn create_chat_monitor(&self) -> Result<crate::chat_monitor::ChatMonitor, ClientError> {
         crate::chat_monitor::ChatMonitor::new(Arc::new(self.clone())).await
+    }
+
+    // ========================================================================
+    // Connection Lifecycle Methods
+    // ========================================================================
+
+    /// Resolves when the underlying connection has ended — socket close, error,
+    /// or `close()`. Never resets; later callers resolve immediately.
+    pub async fn wait_closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                return; // sender dropped = connection task gone = closed
+            }
+        }
+    }
+
+    /// Initiate client-side shutdown. The read loop stops, pending requests fail
+    /// with ConnectionClosed, and wait_closed resolves. Idempotent; chiefly for
+    /// tests and graceful shutdown paths.
+    pub fn close(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 }
 

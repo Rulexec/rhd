@@ -102,6 +102,13 @@ tokio::spawn(async move { (callback)(data).await; });
 **Why:** The server broadcasts all state changes unfiltered; catch-up responses and live events can overlap. Version gating makes duplicates and out-of-order delivery harmless.
 **Example:** See "Plugin State" in [features/plugins.md](features/plugins.md) and "Plugin State" in [`plugins/README.md`](../plugins/README.md).
 
+### Pattern: Plugins Exit on Connection Loss
+
+**Context:** Writing or modifying the keep-alive/main loop of any plugin in `plugins/`.
+**Rule:** End the plugin with a keep-alive that selects on `ChatClient::wait_closed` instead of a bare sleep loop; on connection loss, log and return an error so the process exits nonzero. No in-process reconnect, no respawn loops. `rhd start` is the fail-fast counterpart: any child exit — any status, success included — stops the whole set and exits the supervisor nonzero.
+**Why:** A plugin whose WebSocket died is a silent zombie — parked waiters never drain, tool calls are never answered, yet the process still looks healthy to any supervisor. Fail-fast makes the loss operator-visible, and restarting the set is safe *because* startup recovery re-drives every unfinished sub-chat call; correct recovery makes a restart safer than limping. The `wait_closed` select fires the moment the connection dies — the sleep interval is only a keep-alive artifact and never delays detection.
+**Example:** `rhd_plugin_sub_chat`'s `keep_alive_until_closed` (sub-chats-improvements phase 7, `plans/sub-chats-improvements/phase-7-connection-loss-watchdog.md`) and the recommended keep-alive snippet in [`plugins/README.md`](../plugins/README.md). Follow-up: the other plugins still need to adopt it — a chat-server death already exits the whole set via sub_chat's watchdog, but a plugin-specific disconnect would zombie them.
+
 ### Pattern: Plugin README Maintenance
 
 **Context:** When implementing or modifying any plugin in the `plugins/` directory
