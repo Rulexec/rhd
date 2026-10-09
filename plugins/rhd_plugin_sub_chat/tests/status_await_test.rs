@@ -1,13 +1,18 @@
 //! Phase 5 integration tests: the status/await **gate** — the direct-child
 //! rule (AD-5) and the Wire-Contract error answers that always resolve the
-//! caller's loop (plan tests 1 + 6).
+//! caller's loop (plan tests 1 + 6). The deletion-policy tests at the bottom
+//! cover the sub-chats-improvements Phase 4: a deleted subchat answers its
+//! parked callers with a terminal not-found error instead of parking them
+//! forever.
 
 mod common;
 
+use rhd_chat_api::DeleteChatParams;
 use rhd_plugin_sub_chat::tags;
 
 use common::{
     assert_answer, async_spawn, create_chat, drive_tool_call, get_chat, setup, tool_answers,
+    wait_for_answers,
 };
 
 /// Plan test 1 (direct-child rule) + test 6 (every rejection is answered):
@@ -195,5 +200,127 @@ async fn unknown_targets_and_invalid_arguments_are_answered() {
     assert!(
         env.watcher.watched_ids().await.is_empty(),
         "rejected calls must never register waiters"
+    );
+}
+
+/// Deletion policy (sub-chats-improvements Phase 4): an `rhd_sub_chat_await`
+/// call parked on a running subchat is answered with the exact Wire-Contract
+/// not-found error the moment the subchat is deleted — the monitor's
+/// `chatDeleted` hook purges the waiter; the caller's loop never parks
+/// forever on a chat that can never complete.
+#[tokio::test]
+async fn deleted_subchat_parks_then_answers_not_found() {
+    let env = setup().await;
+    let chat_a = create_chat(&env.client, "caller", vec![]).await;
+    let chat_b = async_spawn(&env, chat_a, "call_spawn_b", "pending work").await;
+
+    // Park the await on the running subchat (queue not drained → pending).
+    drive_tool_call(
+        &env,
+        chat_a,
+        "rhd_sub_chat_await",
+        "call_await_b",
+        &format!(r#"{{"chatId":{chat_b}}}"#),
+    )
+    .await;
+    assert!(
+        env.watcher.watched_ids().await.contains(&chat_b),
+        "await must park a waiter on the running subchat"
+    );
+
+    // Delete the subchat via the raw client.
+    env.client
+        .delete_chat(DeleteChatParams { chat_id: chat_b })
+        .await
+        .expect("deleteChat failed");
+
+    wait_for_answers(&env.client, chat_a, &["call_await_b"]).await;
+    assert_answer(
+        &env.client,
+        chat_a,
+        "call_await_b",
+        &format!("rhd_sub_chat_await error: chat {chat_b} not found"),
+    )
+    .await;
+    common::settle().await;
+    assert!(
+        !env.watcher.watched_ids().await.contains(&chat_b),
+        "the deleted subchat must no longer be watched"
+    );
+}
+
+/// Deletion policy, already-deleted half: dispatching an await on a deleted
+/// subchat answers the same byte-identical not-found error immediately (the
+/// direct-child `getChat` fast path), and — the interesting assertion — no
+/// waiter is ever left behind in the watcher.
+#[tokio::test]
+async fn await_registered_on_already_deleted_subchat_answers_immediately() {
+    let env = setup().await;
+    let chat_a = create_chat(&env.client, "caller", vec![]).await;
+    let chat_b = async_spawn(&env, chat_a, "call_spawn_b", "doomed work").await;
+
+    // Delete first, then dispatch the await call.
+    env.client
+        .delete_chat(DeleteChatParams { chat_id: chat_b })
+        .await
+        .expect("deleteChat failed");
+
+    drive_tool_call(
+        &env,
+        chat_a,
+        "rhd_sub_chat_await",
+        "call_await_b",
+        &format!(r#"{{"chatId":{chat_b}}}"#),
+    )
+    .await;
+    assert_answer(
+        &env.client,
+        chat_a,
+        "call_await_b",
+        &format!("rhd_sub_chat_await error: chat {chat_b} not found"),
+    )
+    .await;
+
+    common::settle().await;
+    assert!(
+        env.watcher.watched_ids().await.is_empty(),
+        "no waiter may be left behind for a deleted subchat"
+    );
+}
+
+/// Deletion policy, sync-spawn half: a parked `rhd_sub_chat` waiter (the
+/// waiter type only the watcher holds — the deletion purge path, not
+/// `ensure_direct_child`) is answered `rhd_sub_chat error: chat <id> not
+/// found` when its subchat is deleted mid-run.
+#[tokio::test]
+async fn sync_spawn_waiter_answered_when_subchat_deleted() {
+    let env = setup().await;
+    let chat_a = create_chat(&env.client, "caller", vec![]).await;
+    let chat_b =
+        common::sync_spawn::sync_spawn(&env, chat_a, "call_sync_b", "running work").await;
+
+    // The sync spawn parked A's call on the activated-but-running subchat.
+    assert!(
+        env.watcher.watched_ids().await.contains(&chat_b),
+        "sync spawn must park a waiter on the running subchat"
+    );
+
+    env.client
+        .delete_chat(DeleteChatParams { chat_id: chat_b })
+        .await
+        .expect("deleteChat failed");
+
+    wait_for_answers(&env.client, chat_a, &["call_sync_b"]).await;
+    assert_answer(
+        &env.client,
+        chat_a,
+        "call_sync_b",
+        &format!("rhd_sub_chat error: chat {chat_b} not found"),
+    )
+    .await;
+    common::settle().await;
+    assert!(
+        !env.watcher.watched_ids().await.contains(&chat_b),
+        "the deleted subchat must no longer be watched"
     );
 }

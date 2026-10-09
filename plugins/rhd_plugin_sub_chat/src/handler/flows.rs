@@ -10,7 +10,7 @@
 //! classify what happened; the live entries ignore them.
 
 use rhd_chat_api::{GetChatParams, ToolCall};
-use rhd_chat_client::{ChatClient, ChatState, ClientError};
+use rhd_chat_client::{ChatClient, ChatState};
 
 use crate::completion;
 use crate::spawn::{self, SpawnError, SpawnPlan};
@@ -171,6 +171,7 @@ pub(crate) async fn spawn_flow(
                 Waiter {
                     parent_chat_id: caller_chat_id,
                     tool_call_id: tool_call_id.clone(),
+                    tool_name: "rhd_sub_chat".to_string(),
                 },
             )
             .await;
@@ -245,6 +246,7 @@ pub(crate) async fn await_flow(
             Waiter {
                 parent_chat_id: caller_chat_id,
                 tool_call_id: tool_call_id.to_string(),
+                tool_name: tool.to_string(),
             },
         )
         .await;
@@ -267,26 +269,13 @@ async fn ensure_direct_child(
         })
         .await
     {
-        Err(e) if is_not_found(&e) => Err(format!("chat {target_chat_id} not found")),
+        Err(e) if reply::is_not_found(&e) => Err(format!("chat {target_chat_id} not found")),
         Err(e) => Err(format!("chat {target_chat_id} lookup failed: {e}")),
         Ok(result) if !tags::is_direct_child(&result.chat.tags, caller_chat_id) => Err(format!(
             "chat {target_chat_id} is not a direct subchat of this chat"
         )),
         Ok(result) => Ok(watcher::chat_state_from_get(&result)),
     }
-}
-
-/// Only the server's structured `CHAT_NOT_FOUND` code (see
-/// `rhd_chat_api::ErrorCode`, surfaced by the client as `ClientError::Server`)
-/// means "this chat does not exist". Everything else — timeouts, connection
-/// drops, other codes — is a lookup failure, deliberately kept distinct from
-/// "not found". The whole mapping lives here, in one place.
-fn is_not_found(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Server { code, .. }
-            if *code == rhd_chat_api::ErrorCode::ChatNotFound.to_string()
-    )
 }
 
 /// Mid-spawn failure answer body (Wire Contract). Callers pass the result to

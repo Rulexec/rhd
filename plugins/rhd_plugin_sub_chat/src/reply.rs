@@ -28,6 +28,19 @@ pub async fn has_tool_result(
         .any(|m| m.tool_call_id.as_deref() == Some(tool_call_id)))
 }
 
+/// Only the server's structured `CHAT_NOT_FOUND` code (see
+/// `rhd_chat_api::ErrorCode`, surfaced by the client as `ClientError::Server`)
+/// means "this chat does not exist". Everything else — timeouts, connection
+/// drops, other codes — is a lookup failure, deliberately kept distinct from
+/// "not found". The whole mapping lives here, in one place.
+pub(crate) fn is_not_found(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Server { code, .. }
+            if *code == rhd_chat_api::ErrorCode::ChatNotFound.to_string()
+    )
+}
+
 /// Post a `tool`-role answer for `tool_call_id` in `chat_id`.
 pub async fn answer_tool_call(
     client: &ChatClient,

@@ -346,7 +346,7 @@ The `rhd_plugin_sub_chat` plugin lets the assistant delegate a self-contained ta
 
 **Answer contracts:**
 - "Completed" = the subchat is idle with a final answer: its last message is a finished, non-streaming assistant message with no tool calls, its queue is empty, and it carries neither `ai_completions:running` nor `ai_completions:error`.
-- A subchat parked on an error reads `pending` — and sync spawns/awaits on it stay parked — until an operator fixes the chat. There are no timeouts anywhere: un-sticking a hung subchat is deliberately an operator action, not a tool-side one.
+- A subchat parked on an error reads `pending` — and sync spawns/awaits on it stay parked — until an operator fixes the chat. There are no timeouts anywhere for chats that still exist: un-sticking a hung subchat is deliberately an operator action, not a tool-side one. A **deleted** subchat is terminal, not hung: parked callers are answered `{tool} error: chat <id> not found` the moment the deletion is observed (the monitor's `chatDeleted` hook, or the not-found fetch when registering).
 - Scope rule: status/await only work on chats this chat spawned itself — grandchildren, siblings, and unrelated chats are refused with a tool error. Malformed or invalid spawn arguments are answered as descriptive tool errors with no chat created, so the model can retry.
 - A mid-spawn failure is answered with an error naming the (still-paused) subchat id when one exists, leaving it intact for recovery or an operator to finish; nothing is silently half-started.
 

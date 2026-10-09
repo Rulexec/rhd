@@ -69,6 +69,7 @@ async fn multiple_waiters_broadcast_and_late_registration_answers_immediately() 
             Waiter {
                 parent_chat_id: chat_a,
                 tool_call_id: "call_w2".to_string(),
+                tool_name: "rhd_sub_chat".to_string(),
             },
         )
         .await;
@@ -102,6 +103,7 @@ async fn multiple_waiters_broadcast_and_late_registration_answers_immediately() 
             Waiter {
                 parent_chat_id: chat_a,
                 tool_call_id: "call_w3".to_string(),
+                tool_name: "rhd_sub_chat".to_string(),
             },
         )
         .await;

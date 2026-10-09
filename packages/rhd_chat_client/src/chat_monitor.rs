@@ -29,6 +29,7 @@ pub struct ChatMonitor {
     _chats_list_token: CancellationToken,
     chat_tokens: Arc<RwLock<Vec<CancellationToken>>>,
     state_change_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64, ChatState) + Send + Sync + 'static>>>>,
+    removed_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64) + Send + Sync + 'static>>>>,
 }
 
 impl ChatMonitor {
@@ -37,6 +38,7 @@ impl ChatMonitor {
         let chat_states = Arc::new(RwLock::new(HashMap::new()));
         let chat_tokens = Arc::new(RwLock::new(Vec::new()));
         let state_change_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64, ChatState) + Send + Sync + 'static>>>> = Arc::new(RwLock::new(Vec::new()));
+        let removed_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64) + Send + Sync + 'static>>>> = Arc::new(RwLock::new(Vec::new()));
 
         // Tell the server to send chats list events
         client
@@ -48,11 +50,13 @@ impl ChatMonitor {
         let chat_tokens_clone = Arc::clone(&chat_tokens);
         let client_clone = Arc::clone(&client);
         let callbacks_clone = Arc::clone(&state_change_callbacks);
+        let removed_clone = Arc::clone(&removed_callbacks);
         let chats_list_token = client.on_chats_list_event(move |event| {
             let states = Arc::clone(&chat_states_clone);
             let tokens = Arc::clone(&chat_tokens_clone);
             let client = Arc::clone(&client_clone);
             let callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64, ChatState) + Send + Sync + 'static>>>> = Arc::clone(&callbacks_clone);
+            let removed_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64) + Send + Sync + 'static>>>> = Arc::clone(&removed_clone);
             async move {
                 match event {
                     ChatsListEvent::ChatCreated(data) => {
@@ -252,6 +256,10 @@ impl ChatMonitor {
                     }
                     ChatsListEvent::ChatDeleted(data) => {
                         states.write().await.remove(&data.chat_id);
+                        let cbs = removed_callbacks.read().await;
+                        for cb in cbs.iter() {
+                            cb(data.chat_id);
+                        }
                     }
                 }
             }
@@ -279,6 +287,7 @@ impl ChatMonitor {
             _chats_list_token: chats_list_token,
             chat_tokens,
             state_change_callbacks,
+            removed_callbacks,
         })
     }
 
@@ -455,5 +464,15 @@ impl ChatMonitor {
             .write()
             .await
             .push(Box::new(callback));
+    }
+
+    /// Register a callback notified when a monitored chat is deleted.
+    /// The callback receives the chat id; it is sync (fire-and-forget) —
+    /// subscribers spawn their own work.
+    pub async fn on_chat_removed<F>(&self, callback: F)
+    where
+        F: Fn(i64) + Send + Sync + 'static,
+    {
+        self.removed_callbacks.write().await.push(Box::new(callback));
     }
 }

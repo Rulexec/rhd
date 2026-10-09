@@ -13,13 +13,17 @@ use rhd_chat_client::{ChatClient, ChatMonitor, ChatState};
 use tokio::sync::RwLock;
 
 use crate::completion;
-use crate::reply::AnswerGuards;
+use crate::reply::{self, AnswerGuards};
 
 /// One parked tool call awaiting its subchat's final answer.
 #[derive(Debug, Clone)]
 pub struct Waiter {
     pub parent_chat_id: i64,
     pub tool_call_id: String,
+    /// Which tool call this waiter answers — "rhd_sub_chat" for sync spawns,
+    /// "rhd_sub_chat_await" for awaits. Deletion error answers are formatted
+    /// per this name (Wire Contract).
+    pub tool_name: String,
 }
 
 /// Registry of waiters plus the answer machinery. Cheap to share
@@ -54,9 +58,11 @@ impl Watcher {
             .or_default()
             .push(waiter);
 
-        // A failed state fetch leaves the waiter registered: if the chat
-        // exists at all, its next state change evaluates the predicate; a
-        // deleted subchat simply keeps the parent parked (no-timeouts policy).
+        // A failed state fetch splits by cause: a definitive not-found means
+        // the subchat was deleted — parked waiters get the terminal
+        // not-found error answer. Any other failure (timeout, disconnect) is
+        // transient: the waiter stays registered and the chat's next state
+        // change (or a deletion event) evaluates it.
         let result = match self
             .client
             .get_chat(GetChatParams {
@@ -66,10 +72,17 @@ impl Watcher {
             .await
         {
             Ok(result) => result,
+            Err(e) if reply::is_not_found(&e) => {
+                tracing::info!(
+                    sub_chat_id,
+                    "watcher: subchat no longer exists; answering parked calls with not-found"
+                );
+                self.purge_as_deleted(sub_chat_id).await;
+                return;
+            }
             Err(e) => {
                 tracing::error!(
-                    sub_chat_id,
-                    error = %e,
+                    sub_chat_id, error = %e,
                     "watcher: failed to fetch subchat state after registering waiter; waiting for the next state change"
                 );
                 return;
@@ -129,6 +142,39 @@ impl Watcher {
         }
     }
 
+    /// Answer every waiter parked on `sub_chat_id` with a not-found error and
+    /// remove them — the subchat was deleted; no completion will ever come.
+    /// Same take-before-answer discipline as `drain_and_answer`, so a concurrent
+    /// completion drain or re-registration cannot double-fire.
+    pub(crate) async fn purge_as_deleted(&self, sub_chat_id: i64) {
+        let Some(waiters) = self.waiters.write().await.remove(&sub_chat_id) else {
+            return;
+        };
+        for waiter in waiters {
+            let message = format!("{} error: chat {sub_chat_id} not found", waiter.tool_name);
+            match self
+                .guards
+                .answer_once(&self.client, waiter.parent_chat_id, &waiter.tool_call_id, message)
+                .await
+            {
+                Ok(true) => tracing::info!(
+                    sub_chat_id, parent_chat_id = waiter.parent_chat_id,
+                    tool_call_id = %waiter.tool_call_id,
+                    "answered parked call: subchat deleted"
+                ),
+                Ok(false) => tracing::debug!(
+                    sub_chat_id, tool_call_id = %waiter.tool_call_id,
+                    "skipped duplicate deletion answer"
+                ),
+                Err(e) => tracing::error!(
+                    sub_chat_id, parent_chat_id = waiter.parent_chat_id,
+                    tool_call_id = %waiter.tool_call_id, error = %e,
+                    "failed to answer deletion error; dropping waiter"
+                ),
+            }
+        }
+    }
+
     /// Subchat ids with at least one waiter (observability/tests).
     pub async fn watched_ids(&self) -> Vec<i64> {
         self.waiters.read().await.keys().copied().collect()
@@ -152,10 +198,12 @@ pub(crate) fn chat_state_from_get(result: &GetChatResult) -> ChatState {
     }
 }
 
-/// Install the single `ChatMonitor` hook fanning every watched chat's state
-/// change into `watcher`. Call once at startup, after the monitor is
+/// Install the `ChatMonitor` hooks fanning state changes and deletions into
+/// `watcher`: the state-change hook answers completed subchats; the removal
+/// hook purges deleted ones. Call once at startup, after the monitor is
 /// constructed and before the keep-alive loop.
 pub async fn install(chat_monitor: &ChatMonitor, watcher: Arc<Watcher>) {
+    let watcher_for_removal = Arc::clone(&watcher);
     chat_monitor
         .on_chat_state_change(move |chat_id, state| {
             let watcher = Arc::clone(&watcher);
@@ -172,6 +220,16 @@ pub async fn install(chat_monitor: &ChatMonitor, watcher: Arc<Watcher>) {
                 if completion::is_completed(&state) {
                     watcher.drain_and_answer(chat_id, &state).await;
                 }
+            });
+        })
+        .await;
+
+    chat_monitor
+        .on_chat_removed(move |chat_id| {
+            let watcher = Arc::clone(&watcher_for_removal);
+            tokio::spawn(async move {
+                // Unconditional purge: no-op when nothing is parked on it.
+                watcher.purge_as_deleted(chat_id).await;
             });
         })
         .await;
@@ -261,10 +319,42 @@ mod tests {
         let waiter = Waiter {
             parent_chat_id: 7,
             tool_call_id: "call_x".to_string(),
+            tool_name: "rhd_sub_chat".to_string(),
         };
         let copy = waiter.clone();
         assert_eq!(copy.parent_chat_id, 7);
         assert_eq!(copy.tool_call_id, "call_x");
+        assert_eq!(copy.tool_name, "rhd_sub_chat");
         assert!(format!("{waiter:?}").contains("call_x"));
+    }
+
+    /// `is_not_found` classifies ONLY the server's structured `CHAT_NOT_FOUND`
+    /// code as "chat gone" — other server codes, timeouts, and connection
+    /// drops stay transient/transports failures (the watcher keeps waiting on
+    /// those; only a definitive not-found purges).
+    #[test]
+    fn is_not_found_classifies_only_chat_not_found() {
+        use rhd_chat_client::ClientError;
+
+        let not_found = ClientError::Server {
+            code: rhd_chat_api::ErrorCode::ChatNotFound.to_string(),
+            message: "Chat with ID 42 not found".to_string(),
+        };
+        assert!(reply::is_not_found(&not_found));
+
+        for code in ["MESSAGE_NOT_FOUND", "INVALID_REQUEST", "INTERNAL_ERROR"] {
+            let other = ClientError::Server {
+                code: code.to_string(),
+                message: "unrelated".to_string(),
+            };
+            assert!(
+                !reply::is_not_found(&other),
+                "{code} must not classify as not-found"
+            );
+        }
+        assert!(!reply::is_not_found(&ClientError::Timeout(
+            "request timed out".to_string()
+        )));
+        assert!(!reply::is_not_found(&ClientError::ConnectionClosed));
     }
 }
