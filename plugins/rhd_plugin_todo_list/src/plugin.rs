@@ -19,14 +19,15 @@ use crate::tool_handler;
 /// This function implements the complete plugin lifecycle:
 /// 1. Connect to chat server
 /// 2. Register as plugin
-/// 3. Process pending acks
-/// 4. Create monitors
-/// 5. Subscribe to all chats
-/// 6. Register callbacks for:
+/// 3. Create chat monitor + todo store (captures for the live handler)
+/// 4. Subscribe to ai_completions:preRequest custom events — BEFORE the
+///    pending-acks drain so no broadcast can fall between the two
+/// 5. Process pending acks
+/// 6. Subscribe to all chats
+/// 7. Register callbacks for:
 ///    - Chat state changes (detect new chats)
 ///    - Tool calls for rhd_set_todo_list
-///    - ai_completions:preRequest custom events
-/// 7. Main loop (keep alive)
+/// 8. Main loop (keep alive)
 pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginError> {
     // Load templates
     let templates = Arc::new(Templates::load().map_err(|e| PluginError::Template(e.to_string()))?);
@@ -49,6 +50,161 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
         .map_err(|e| PluginError::Registration(e.to_string()))?;
     tracing::info!("Registered as plugin: {}", plugin_id);
 
+    // Create chat monitor and todo store up front: the live custom-event
+    // subscription below captures both, and that subscription is registered
+    // BEFORE the pending-acks drain — the reverse order leaves a window in
+    // which a broadcast event is in neither the pending snapshot nor the
+    // live subscription — never acked, the sender parks for its timeout and
+    // errors the chat. A double-ack (event seen live AND still in the
+    // pending list) is harmless: the server re-stores the ack and
+    // re-broadcasts customEventAcknowledged, and ack waiting is set-based.
+    // See memory/development.md "Every Plugin Must Acknowledge Live Custom
+    // Events".
+    let chat_monitor = Arc::new(
+        client
+            .create_chat_monitor()
+            .await
+            .map_err(|e| PluginError::MonitorCreate(e.to_string()))?,
+    );
+    tracing::info!("Created chat monitor");
+
+    let todo_store = Arc::new(TodoStore::new());
+
+    // Live handling of ai_completions:preRequest (inject the current todo
+    // list, then ack); every other custom event is acked unhandled.
+    let client_for_events = Arc::clone(&client);
+    let chat_monitor_for_events = Arc::clone(&chat_monitor);
+    let todo_store_for_events = Arc::clone(&todo_store);
+    let templates_for_events = Arc::clone(&templates);
+
+    client.on_custom_event(move |event| {
+        let client = Arc::clone(&client_for_events);
+        let _chat_monitor = Arc::clone(&chat_monitor_for_events);
+        let todo_store = Arc::clone(&todo_store_for_events);
+        let templates = Arc::clone(&templates_for_events);
+
+        async move {
+            let event_id = event.event_id.clone();
+
+            // Only handle ai_completions:preRequest events
+            if event.event_name != "ai_completions:preRequest" {
+                // Acknowledge events we don't handle to avoid blocking the system
+                tracing::debug!(
+                    event_id = %event_id,
+                    event_name = %event.event_name,
+                    "acknowledging unhandled event"
+                );
+                let _ = client
+                    .ack_custom_event(AckCustomEventParams {
+                        event_id: event_id.clone(),
+                        is_rejected: None,
+                    })
+                    .await;
+                return;
+            }
+            tracing::info!(
+                event_id = %event_id,
+                "received ai_completions:preRequest event"
+            );
+
+            // Extract chat ID from event
+            let chat_id = match extract_chat_id_from_event(&event) {
+                Some(id) => id,
+                None => {
+                    tracing::warn!(
+                        event_id = %event_id,
+                        "event missing chatId, acknowledging without action"
+                    );
+                    let _ = client
+                        .ack_custom_event(AckCustomEventParams {
+                            event_id: event_id.clone(),
+                            is_rejected: None,
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            // Get current todo list
+            let todo_items = todo_store.get(chat_id).await;
+
+            // Inject todo list as system message
+            let content = match todo_items {
+                Some(items) if !items.is_empty() => {
+                    tracing::debug!(
+                        chat_id = chat_id,
+                        items_count = items.len(),
+                        "injecting todo list with items"
+                    );
+                    templates.render_todo_list_with_items(&items)
+                }
+                _ => {
+                    tracing::debug!(chat_id = chat_id, "injecting empty todo list template");
+                    templates.todo_list_empty().to_string()
+                }
+            };
+
+            tracing::warn!(
+                event_id = %event_id,
+                chat_id = chat_id,
+                "about to add todo_list:current system message"
+            );
+
+            let add_result = client
+                .add_message(AddMessageParams {
+                    chat_id,
+                    role: "system".to_string(),
+                    content,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    tags: vec!["todo_list:current".to_string()],
+                    is_finished: true,
+                    is_streaming: false,
+                })
+                .await;
+
+            tracing::warn!(
+                event_id = %event_id,
+                chat_id = chat_id,
+                "finished adding todo_list:current system message"
+            );
+
+            if let Err(e) = add_result {
+                tracing::error!(
+                    chat_id = chat_id,
+                    error = %e,
+                    "failed to inject todo list"
+                );
+            }
+
+            // Acknowledge the event
+            match client
+                .ack_custom_event(AckCustomEventParams {
+                    event_id: event_id.clone(),
+                    is_rejected: None,
+                })
+                .await
+            {
+                Ok(_) => {
+                    tracing::info!(
+                        event_id = %event_id,
+                        chat_id = chat_id,
+                        "acknowledged ai_completions:preRequest event"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(
+                        event_id = %event_id,
+                        chat_id = chat_id,
+                        error = %e,
+                        "failed to acknowledge event"
+                    );
+                }
+            }
+        }
+    });
+    tracing::info!("Subscribed to ai_completions:preRequest events");
+
     // Process pending acks
     let pending_acks = client
         .get_pending_acks(GetPendingAcksParams {})
@@ -67,24 +223,12 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
             .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
     }
 
-    // Create chat monitor
-    let chat_monitor = Arc::new(
-        client
-            .create_chat_monitor()
-            .await
-            .map_err(|e| PluginError::MonitorCreate(e.to_string()))?,
-    );
-    tracing::info!("Created chat monitor");
-
     // Subscribe to all chats
     chat_monitor
         .subscribe_to_all_chats()
         .await
         .map_err(|e| PluginError::Subscription(e.to_string()))?;
     tracing::info!("Subscribed to all chats");
-
-    // Create todo store
-    let todo_store = Arc::new(TodoStore::new());
 
     // Track which chats have been initialized (contract message + tool registered)
     let initialized_chats = Arc::new(RwLock::new(std::collections::HashSet::new()));
@@ -222,140 +366,6 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
         },
     );
     tracing::info!("Subscribed to rhd_set_todo_list tool calls");
-
-    // Subscribe to ai_completions:preRequest custom events
-    let client_for_events = Arc::clone(&client);
-    let chat_monitor_for_events = Arc::clone(&chat_monitor);
-    let todo_store_for_events = Arc::clone(&todo_store);
-    let templates_for_events = Arc::clone(&templates);
-
-    client.on_custom_event(move |event| {
-        let client = Arc::clone(&client_for_events);
-        let _chat_monitor = Arc::clone(&chat_monitor_for_events);
-        let todo_store = Arc::clone(&todo_store_for_events);
-        let templates = Arc::clone(&templates_for_events);
-
-        async move {
-            let event_id = event.event_id.clone();
-
-            // Only handle ai_completions:preRequest events
-            if event.event_name != "ai_completions:preRequest" {
-                // Acknowledge events we don't handle to avoid blocking the system
-                tracing::debug!(
-                    event_id = %event_id,
-                    event_name = %event.event_name,
-                    "acknowledging unhandled event"
-                );
-                let _ = client
-                    .ack_custom_event(AckCustomEventParams {
-                        event_id: event_id.clone(),
-                        is_rejected: None,
-                    })
-                    .await;
-                return;
-            }
-            tracing::info!(
-                event_id = %event_id,
-                "received ai_completions:preRequest event"
-            );
-
-            // Extract chat ID from event
-            let chat_id = match extract_chat_id_from_event(&event) {
-                Some(id) => id,
-                None => {
-                    tracing::warn!(
-                        event_id = %event_id,
-                        "event missing chatId, acknowledging without action"
-                    );
-                    let _ = client
-                        .ack_custom_event(AckCustomEventParams {
-                            event_id: event_id.clone(),
-                            is_rejected: None,
-                        })
-                        .await;
-                    return;
-                }
-            };
-
-            // Get current todo list
-            let todo_items = todo_store.get(chat_id).await;
-
-            // Inject todo list as system message
-            let content = match todo_items {
-                Some(items) if !items.is_empty() => {
-                    tracing::debug!(
-                        chat_id = chat_id,
-                        items_count = items.len(),
-                        "injecting todo list with items"
-                    );
-                    templates.render_todo_list_with_items(&items)
-                }
-                _ => {
-                    tracing::debug!(chat_id = chat_id, "injecting empty todo list template");
-                    templates.todo_list_empty().to_string()
-                }
-            };
-
-            tracing::warn!(
-                event_id = %event_id,
-                chat_id = chat_id,
-                "about to add todo_list:current system message"
-            );
-
-            let add_result = client
-                .add_message(AddMessageParams {
-                    chat_id,
-                    role: "system".to_string(),
-                    content,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    tags: vec!["todo_list:current".to_string()],
-                    is_finished: true,
-                    is_streaming: false,
-                })
-                .await;
-
-            tracing::warn!(
-                event_id = %event_id,
-                chat_id = chat_id,
-                "finished adding todo_list:current system message"
-            );
-
-            if let Err(e) = add_result {
-                tracing::error!(
-                    chat_id = chat_id,
-                    error = %e,
-                    "failed to inject todo list"
-                );
-            }
-
-            // Acknowledge the event
-            match client
-                .ack_custom_event(AckCustomEventParams {
-                    event_id: event_id.clone(),
-                    is_rejected: None,
-                })
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!(
-                        event_id = %event_id,
-                        chat_id = chat_id,
-                        "acknowledged ai_completions:preRequest event"
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        event_id = %event_id,
-                        chat_id = chat_id,
-                        error = %e,
-                        "failed to acknowledge event"
-                    );
-                }
-            }
-        }
-    });
-    tracing::info!("Subscribed to ai_completions:preRequest events");
 
     // Keep the plugin running
     tracing::info!("Plugin running in event-driven mode");

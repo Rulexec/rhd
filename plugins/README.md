@@ -10,9 +10,10 @@ Plugins follow a standard lifecycle:
 
 1. **Connect**: Plugin connects to chat server via WebSocket
 2. **Register**: Plugin calls `registerPlugin` with unique ID
-3. **Get Pending Acks**: Plugin calls `getPendingAcks` to recover missed events
-4. **Subscribe**: Plugin subscribes to relevant events (chat list, individual chats, plugins list)
-5. **React**: Plugin responds to events based on its logic
+3. **Subscribe to custom events**: Plugin registers its live `on_custom_event` ack handler — always **before** the pending-acks drain (see ["Acknowledging Unhandled Events"](#acknowledging-unhandled-events))
+4. **Get Pending Acks**: Plugin calls `getPendingAcks` to recover missed events
+5. **Subscribe**: Plugin subscribes to relevant events (chat list, individual chats, plugins list)
+6. **React**: Plugin responds to events based on its logic
 
 ## Event Model
 
@@ -33,7 +34,7 @@ Plugins acknowledge events via `ackCustomEvent`. This is used for coordination b
 
 ### Pending Acks
 
-Events that haven't been acknowledged by the current plugin are called "pending acks". On startup, plugins must call `getPendingAcks` to handle events they may have missed while disconnected.
+Events that haven't been acknowledged by the current plugin are called "pending acks". On startup, plugins must call `getPendingAcks` to handle events they may have missed while disconnected — **after** registering their live `on_custom_event` subscription (see ["Acknowledging Unhandled Events"](#acknowledging-unhandled-events) for why the order matters).
 
 ## Tool Call Tags
 
@@ -123,6 +124,7 @@ Each plugin should document:
 4. **Implement main plugin logic**
    - Connect to chat server
    - Register as plugin
+   - Subscribe to custom events via `on_custom_event` and ack unhandled ones (before the pending-acks drain — see "Acknowledging Unhandled Events")
    - Get and process pending acks
    - Subscribe to relevant events
    - Implement event handlers
@@ -233,6 +235,8 @@ This pattern doesn't scale and wastes resources checking chats that haven't chan
 
 Every plugin **must subscribe** to custom events via `on_custom_event` — even if it handles none — and **acknowledge all events it receives**. This is critical for the coordination system to work correctly. The startup `getPendingAcks` drain alone is NOT sufficient: events delivered while the plugin is running would never be acked.
 
+**Required ordering — subscribe live BEFORE draining pending acks.** Register the `on_custom_event` subscription immediately after `registerPlugin` succeeds, and only then call `getPendingAcks`. The reverse order leaves a window in which a broadcast event (e.g. `ai_completions:preRequest` / `ai_completions:preDrainQueue`, which fire exactly when a chat starts moving) is in **neither** the pending-acks snapshot **nor** the live subscription — it is never acked, the sender's all-plugin ack wait parks for its 30 s timeout, and the chat is errored. The resulting double-acks (an event delivered live that also appears in the pending list) are harmless: the server stores acks idempotently and re-broadcasts `customEventAcknowledged`, and ack waiting is set-based.
+
 **Why this matters:**
 - The sender of a custom event waits for acknowledgments from all registered plugins
 - If a plugin doesn't acknowledge an event, the sender will timeout waiting
@@ -294,11 +298,12 @@ client.on_custom_event(move |event| {
 
 ### Best Practices for Custom Events
 
-1. **Always acknowledge**: Every custom event must be acknowledged, whether handled or not
-2. **Acknowledge early for unhandled events**: Don't process unhandled events, just acknowledge and return
-3. **Acknowledge after processing**: For handled events, acknowledge after completing the work
-4. **Handle acknowledgment errors**: Log errors but don't fail the plugin if acknowledgment fails
-5. **Use event filtering**: Check event name early to avoid unnecessary processing
+1. **Subscribe before draining**: Register `on_custom_event` immediately after `registerPlugin`, before `getPendingAcks` — events broadcast in between would otherwise be acked by neither path (double-acks in the overlap are harmless)
+2. **Always acknowledge**: Every custom event must be acknowledged, whether handled or not
+3. **Acknowledge early for unhandled events**: Don't process unhandled events, just acknowledge and return
+4. **Acknowledge after processing**: For handled events, acknowledge after completing the work
+5. **Handle acknowledgment errors**: Log errors but don't fail the plugin if acknowledgment fails
+6. **Use event filtering**: Check event name early to avoid unnecessary processing
 
 ## Examples
 

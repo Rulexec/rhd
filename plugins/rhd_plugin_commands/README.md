@@ -30,9 +30,12 @@ The plugin is purely event-driven (no polling, no ChatMonitor):
 - **All other custom events** are acknowledged unhandled (required so senders
   waiting for acks are never blocked).
 
-- **Startup recovery**: `getPendingAcks` is processed before subscribing; any
-  pending `preDrainQueue` events are handled like live ones. Re-parsing is
-  safe: fully-stripped messages parse to no commands and pass through.
+- **Startup recovery**: the live custom-event subscription is registered
+  before the `getPendingAcks` drain (so no broadcast falls between the two;
+  a repeat ack of an event already seen live is harmless — the server stores
+  acks idempotently); any pending `preDrainQueue` events are handled like
+  live ones. Re-parsing is safe: fully-stripped messages parse to no commands
+  and pass through.
 
 ## Events Emitted
 

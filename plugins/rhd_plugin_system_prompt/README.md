@@ -64,6 +64,7 @@ Run the plugin:
 1. **Startup**:
    - Loads configuration and validates all prompt files exist
    - Connects to the chat server and registers as a plugin
+   - Subscribes to custom events (live ack loop) before draining pending acks
    - Subscribes to all chats
    - Performs startup reconciliation to inject prompts for existing chats
 

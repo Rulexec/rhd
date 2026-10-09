@@ -41,7 +41,7 @@ The plugin keeps **zero private state**, so a restart loses only in-memory waite
 
 - Chat state changes (via `ChatMonitor::subscribe_to_all_chats` + `on_chat_state_change`).
 - `assistantMessageWithToolCalls` for the three sub-chat tool names, all chats (via `on_tool_call(0, …)`; the client dispatcher runs the callback in a spawned task, so inline client requests inside the handler are safe).
-- All custom events are **acknowledged unhandled** (via `on_custom_event`) — the plugin reacts to none, but must never stall senders' all-plugin ack waits (its own subchats run through that pipeline).
+- All custom events are **acknowledged unhandled** (via `on_custom_event`) — the plugin reacts to none, but must never stall senders' all-plugin ack waits (its own subchats run through that pipeline). The subscription is registered before the `getPendingAcks` drain so no broadcast can fall between the two.
 
 ## Events Emitted
 

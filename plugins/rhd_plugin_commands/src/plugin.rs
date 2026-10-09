@@ -1,10 +1,12 @@
 //! Core plugin lifecycle for the slash-commands plugin.
 //!
-//! Connect → register → pending-acks recovery → custom-event subscription →
-//! keepalive loop (same shape as `rhd_plugin_system_prompt`). Every custom
-//! event received is acknowledged, handled or not: the emitter
-//! (`ai_completions`) waits 30 s for acks and parks the chat on timeout, so
-//! skipping an ack is the one thing this plugin must never do.
+//! Connect → register → custom-event subscription → pending-acks recovery →
+//! keepalive loop (same shape as `rhd_plugin_system_prompt`; the live
+//! subscription is registered BEFORE the pending-acks drain so no broadcast
+//! can fall between the two). Every custom event received is acknowledged,
+//! handled or not: the emitter (`ai_completions`) waits 30 s for acks and
+//! parks the chat on timeout, so skipping an ack is the one thing this
+//! plugin must never do.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +24,8 @@ use crate::executor;
 /// Lifecycle:
 /// 1. Connect to chat server (with retry)
 /// 2. Register as plugin
-/// 3. Process pending acks (recover `preDrainQueue` events missed while down)
-/// 4. Subscribe to custom events (`executor::process_queue` on preDrainQueue)
+/// 3. Subscribe to custom events (`executor::process_queue` on preDrainQueue)
+/// 4. Process pending acks (recover `preDrainQueue` events missed while down)
 /// 5. Keep running (event-driven; no polling)
 pub async fn run_plugin(
     server_url: &str,
@@ -49,6 +51,30 @@ pub async fn run_plugin(
 
     tracing::info!("Registered as plugin: {}", plugin_id);
 
+    // Live handling. NOTE: rhd_chat_client spawns each subscription callback
+    // on its own task (see the deadlock rule in memory/development.md), so
+    // the requests awaited inside the handler below never block the WS read
+    // task.
+    //
+    // Registered BEFORE the pending-acks drain below: the reverse order
+    // leaves a window in which a broadcast event is in neither the pending
+    // snapshot nor the live subscription — never acked, the sender parks for
+    // its timeout and errors the chat. A double-ack (event seen live AND
+    // still in the pending list) is harmless: the server re-stores the ack
+    // and re-broadcasts customEventAcknowledged, and ack waiting is
+    // set-based. See memory/development.md "Every Plugin Must Acknowledge
+    // Live Custom Events".
+    let client_for_events = Arc::clone(&client);
+    let registry = Arc::new(registry);
+    let registry_for_events = Arc::clone(&registry);
+    client.on_custom_event(move |event| {
+        let client = Arc::clone(&client_for_events);
+        let registry = Arc::clone(&registry_for_events);
+        async move {
+            handle_custom_event(&client, &registry, event).await;
+        }
+    });
+
     // Recovery: process preDrainQueue events missed while disconnected.
     let pending = client
         .get_pending_acks(GetPendingAcksParams {})
@@ -59,20 +85,6 @@ pub async fn run_plugin(
     for event in pending.pending_events {
         recover_pending_event(&client, &registry, event).await;
     }
-
-    // Live handling. NOTE: rhd_chat_client spawns each subscription callback
-    // on its own task (see the deadlock rule in memory/development.md), so
-    // the requests awaited inside the handler below never block the WS read
-    // task.
-    let client_for_events = Arc::clone(&client);
-    let registry_for_events = Arc::new(registry);
-    client.on_custom_event(move |event| {
-        let client = Arc::clone(&client_for_events);
-        let registry = Arc::clone(&registry_for_events);
-        async move {
-            handle_custom_event(&client, &registry, event).await;
-        }
-    });
 
     tracing::info!("Plugin running in event-driven mode");
     loop {

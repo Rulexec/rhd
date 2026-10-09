@@ -17,10 +17,12 @@ use crate::templates::Templates;
 /// Lifecycle:
 /// 1. Connect to chat server
 /// 2. Register as plugin
-/// 3. Process pending acks
-/// 4. Subscribe to custom events and acknowledge them unhandled (the plugin
+/// 3. Subscribe to custom events and acknowledge them unhandled (the plugin
 ///    reacts to none — never acking would park senders' coordination waits,
-///    e.g. `ai_completions:preRequest` / `ai_completions:preDrainQueue`)
+///    e.g. `ai_completions:preRequest` / `ai_completions:preDrainQueue`;
+///    the subscription is registered BEFORE the pending-acks drain so no
+///    broadcast can fall between the two)
+/// 4. Process pending acks
 /// 5. Create chat monitor, subscribe to all chats
 /// 6. On every chat state change: register rhd_choice tool once per chat
 /// 7. Main loop (keep alive)
@@ -43,29 +45,20 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
         .map_err(|e| PluginError::Registration(e.to_string()))?;
     tracing::info!("Registered as plugin: {}", plugin_id);
 
-    // Drain pending acks so other plugins' coordination is never blocked by us.
-    let pending_acks = client
-        .get_pending_acks(GetPendingAcksParams {})
-        .await
-        .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
-    tracing::info!("Found {} pending acks", pending_acks.pending_events.len());
-
-    for event in pending_acks.pending_events {
-        tracing::info!("Processing pending event: {}", event.event_name);
-        client
-            .ack_custom_event(AckCustomEventParams {
-                event_id: event.event_id,
-                is_rejected: None,
-            })
-            .await
-            .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
-    }
-
-    // Acknowledge every live custom event. The choice plugin reacts to none of
-    // them, but senders (e.g. ai_completions on `preRequest` / `preDrainQueue`)
-    // wait for an ack from every registered plugin — a missing ack here would
-    // stall the coordination timeout. See plugins/README.md, "Acknowledging
-    // Unhandled Events".
+    // Live ack subscription FIRST, pending drain second. The reverse order
+    // leaves a window in which a broadcast event is in neither the pending
+    // snapshot nor the live subscription — never acked, the sender parks for
+    // its timeout and errors the chat. A double-ack (event seen live AND
+    // still in the pending list) is harmless: the server re-stores the ack
+    // and re-broadcasts customEventAcknowledged, and ack waiting is
+    // set-based. See memory/development.md "Every Plugin Must Acknowledge
+    // Live Custom Events".
+    //
+    // The choice plugin reacts to none of them, but senders (e.g.
+    // ai_completions on `preRequest` / `preDrainQueue`) wait for an ack from
+    // every registered plugin — a missing ack here would stall the
+    // coordination timeout. See plugins/README.md, "Acknowledging Unhandled
+    // Events".
     let client_for_events = Arc::clone(&client);
     let _custom_event_token = client.on_custom_event(move |event| {
         let client = Arc::clone(&client_for_events);
@@ -83,6 +76,24 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
                 .await;
         }
     });
+
+    // Drain pending acks so other plugins' coordination is never blocked by us.
+    let pending_acks = client
+        .get_pending_acks(GetPendingAcksParams {})
+        .await
+        .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
+    tracing::info!("Found {} pending acks", pending_acks.pending_events.len());
+
+    for event in pending_acks.pending_events {
+        tracing::info!("Processing pending event: {}", event.event_name);
+        client
+            .ack_custom_event(AckCustomEventParams {
+                event_id: event.event_id,
+                is_rejected: None,
+            })
+            .await
+            .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
+    }
 
     let chat_monitor = Arc::new(
         client

@@ -40,7 +40,36 @@ pub async fn run_plugin(
         .map_err(|e| PluginError::Registration(e.to_string()))?;
     tracing::info!("Registered as plugin: {}", plugin_id);
 
-    // 2. Best-effort pool startup; build tracker; push initial state.
+    // 2. Acknowledge all custom events (AD-8) so preRequest coordination
+    //    never blocks on this plugin. Registered BEFORE the pending-acks
+    //    drain (step 4): the reverse order leaves a window in which a
+    //    broadcast event is in neither the pending snapshot nor the live
+    //    subscription — never acked, the sender parks for its timeout and
+    //    errors the chat. A double-ack (event seen live AND still in the
+    //    pending list) is harmless: the server re-stores the ack and
+    //    re-broadcasts customEventAcknowledged, and ack waiting is
+    //    set-based. See memory/development.md "Every Plugin Must Acknowledge
+    //    Live Custom Events". It also precedes pool startup, which can take
+    //    arbitrarily long.
+    let client_for_events = Arc::clone(&client);
+    let _custom_event_token = client.on_custom_event(move |event| {
+        let client = Arc::clone(&client_for_events);
+        async move {
+            tracing::debug!(
+                event_id = %event.event_id,
+                event_name = %event.event_name,
+                "acknowledging custom event"
+            );
+            let _ = client
+                .ack_custom_event(AckCustomEventParams {
+                    event_id: event.event_id,
+                    is_rejected: None,
+                })
+                .await;
+        }
+    });
+
+    // 3. Best-effort pool startup; build tracker; push initial state.
     let (pool, reports) = McpPool::startup(&config).await;
     let pool = Arc::new(pool);
     tracing::info!(
@@ -57,7 +86,7 @@ pub async fn run_plugin(
         .map_err(|e| PluginError::StatusReport(e.to_string()))?;
     tracing::info!("MCP status state pushed ({} servers)", reports.len());
 
-    // 3. Drain pending acks (missed while disconnected).
+    // 4. Drain pending acks (missed while disconnected).
     let pending_acks = client
         .get_pending_acks(GetPendingAcksParams {})
         .await
@@ -73,7 +102,7 @@ pub async fn run_plugin(
             .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
     }
 
-    // 4. Chat monitor over all chats.
+    // 5. Chat monitor over all chats.
     let chat_monitor = Arc::new(
         client
             .create_chat_monitor()
@@ -88,7 +117,7 @@ pub async fn run_plugin(
 
     let registrations: ChatRegistrations = Arc::new(RwLock::new(HashMap::new()));
 
-    // 5. Event-driven registration on chat state changes.
+    // 6. Event-driven registration on chat state changes.
     {
         let client_c = Arc::clone(&client);
         let pool_c = Arc::clone(&pool);
@@ -116,7 +145,7 @@ pub async fn run_plugin(
             .await;
     }
 
-    // 6. Startup reconciliation: existing chats may already be eligible.
+    // 7. Startup reconciliation: existing chats may already be eligible.
     for chat_id in chat_monitor.get_chat_ids().await {
         if let Some(state) = chat_monitor.get_chat_state(chat_id).await {
             if let Err(e) =
@@ -127,26 +156,6 @@ pub async fn run_plugin(
         }
     }
     tracing::info!("Startup reconciliation complete");
-
-    // 7. Acknowledge all custom events (AD-8) so preRequest coordination
-    //    never blocks on this plugin.
-    let client_for_events = Arc::clone(&client);
-    let _custom_event_token = client.on_custom_event(move |event| {
-        let client = Arc::clone(&client_for_events);
-        async move {
-            tracing::debug!(
-                event_id = %event.event_id,
-                event_name = %event.event_name,
-                "acknowledging custom event"
-            );
-            let _ = client
-                .ack_custom_event(AckCustomEventParams {
-                    event_id: event.event_id,
-                    is_rejected: None,
-                })
-                .await;
-        }
-    });
 
     // 8. Execute tool calls for the prefixed names we registered.
     //    `_tool_call_token` must stay alive until the keep-alive loop:

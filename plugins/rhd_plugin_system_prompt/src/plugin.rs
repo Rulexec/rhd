@@ -14,9 +14,10 @@ use crate::system_prompt;
 /// This function implements the complete plugin lifecycle:
 /// 1. Connect to chat server
 /// 2. Register as plugin
-/// 3. Process pending acks
-/// 4. Create monitors
-/// 5. Subscribe to all chats
+/// 3. Create monitors, subscribe to all chats
+/// 4. Subscribe to custom events (live ack loop — registered BEFORE the
+///    pending-acks drain so no broadcast can fall between the two)
+/// 5. Process pending acks
 /// 6. Startup reconciliation
 /// 7. Main loop: check for missing system prompts
 pub async fn run_plugin(
@@ -44,27 +45,16 @@ pub async fn run_plugin(
 
     tracing::info!("Registered as plugin: {}", plugin_id);
 
-    // Get pending acks
-    let pending_acks = client
-        .get_pending_acks(GetPendingAcksParams {})
-        .await
-        .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
-
-    tracing::info!("Found {} pending acks", pending_acks.pending_events.len());
-
-    // Process pending acks
-    for event in pending_acks.pending_events {
-        tracing::info!("Processing pending event: {}", event.event_name);
-        client
-            .ack_custom_event(rhd_chat_api::AckCustomEventParams {
-                event_id: event.event_id,
-                is_rejected: None,
-            })
-            .await
-            .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
-    }
-
-    // Create chat monitor
+    // Create chat monitor. This block and the custom-event subscription
+    // below are deliberately placed BEFORE the pending-acks drain: the
+    // handler captures the monitor, and the reverse order (drain first,
+    // subscribe second) leaves a window in which a broadcast event is in
+    // neither the pending snapshot nor the live subscription — never acked,
+    // the sender parks for its timeout and errors the chat. A double-ack
+    // (event seen live AND still in the pending list) is harmless: the
+    // server re-stores the ack and re-broadcasts customEventAcknowledged,
+    // and ack waiting is set-based. See memory/development.md "Every Plugin
+    // Must Acknowledge Live Custom Events".
     let chat_monitor = Arc::new(
         client
             .create_chat_monitor()
@@ -253,6 +243,26 @@ pub async fn run_plugin(
     });
 
     tracing::info!("Subscribed to custom events for coordination");
+
+    // Drain pending acks (missed while disconnected) so senders' coordination
+    // is never blocked by us. Runs AFTER the live subscription above.
+    let pending_acks = client
+        .get_pending_acks(GetPendingAcksParams {})
+        .await
+        .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
+
+    tracing::info!("Found {} pending acks", pending_acks.pending_events.len());
+
+    for event in pending_acks.pending_events {
+        tracing::info!("Processing pending event: {}", event.event_name);
+        client
+            .ack_custom_event(rhd_chat_api::AckCustomEventParams {
+                event_id: event.event_id,
+                is_rejected: None,
+            })
+            .await
+            .map_err(|e| PluginError::PendingAcks(e.to_string()))?;
+    }
 
     // Startup reconciliation
     let injected_count = startup_reconciliation(&client, &chat_monitor, &cached_prompts).await?;
