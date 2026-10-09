@@ -301,11 +301,26 @@ impl ChatMonitor {
     }
 
     /// Subscribe to events for all monitored chats.
+    ///
+    /// Per-chat failures are logged and skipped — most importantly a chat that
+    /// vanished between the monitor snapshot and this call (server answers
+    /// CHAT_NOT_FOUND): killing the whole monitor over a deleted chat turns a
+    /// benign race into a startup abort for every plugin using the monitor.
+    /// A not-found chat is dropped from the tracked state (it no longer exists);
+    /// any other failure leaves the state entry — its next state change, or the
+    /// next monitor construction, re-converges.
     pub async fn subscribe_to_all_chats(&self) -> Result<(), ClientError> {
         let chat_ids: Vec<i64> = self.chat_states.read().await.keys().cloned().collect();
 
         for chat_id in chat_ids {
-            self.subscribe_to_chat(chat_id).await?;
+            if let Err(e) = self.subscribe_to_chat(chat_id).await {
+                if is_chat_not_found(&e) {
+                    tracing::debug!(chat_id, error = %e, "chat vanished before subscribe; dropping from monitor");
+                    self.chat_states.write().await.remove(&chat_id);
+                } else {
+                    tracing::warn!(chat_id, error = %e, "subscribe_to_chat failed; skipping chat");
+                }
+            }
         }
 
         Ok(())
@@ -480,6 +495,16 @@ impl ChatMonitor {
     {
         self.removed_callbacks.write().await.push(Box::new(callback));
     }
+}
+
+/// True when the error is the server's structured CHAT_NOT_FOUND code — the
+/// chat definitively does not exist (as opposed to timeouts/disconnects).
+fn is_chat_not_found(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Server { code, .. }
+            if *code == rhd_chat_api::ErrorCode::ChatNotFound.to_string()
+    )
 }
 
 #[cfg(test)]

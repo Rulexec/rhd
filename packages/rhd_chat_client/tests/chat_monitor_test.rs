@@ -260,6 +260,90 @@ async fn refetch_after_tag_change_exposes_new_tags() {
     );
 }
 
+/// Regression (sub-chats-improvements phase 6): a chat deleted between the
+/// monitor's snapshot and `subscribe_to_all_chats` must not abort the
+/// aggregate call — per-chat subscribe failures are logged and skipped. The
+/// test is intentionally branch-tolerant: either the monitor's ChatDeleted
+/// handler already dropped the chat (the subscribe loop never touches it) or
+/// the subscribe fails CHAT_NOT_FOUND and is skipped — both orderings must
+/// yield Ok, so do not "fix" this into a deterministic sleep; before the fix
+/// the second branch aborted with `Err(Server { CHAT_NOT_FOUND })`.
+#[tokio::test]
+async fn subscribe_to_all_chats_survives_deleted_chat() {
+    let (url, _server) = start_server().await;
+
+    let client_b = ChatClient::connect(&url)
+        .await
+        .expect("driver client connect failed");
+    client_b
+        .register_plugin(RegisterPluginParams {
+            plugin_id: "chat-monitor-test-b".to_string(),
+        })
+        .await
+        .expect("driver client registration failed");
+    let chat_c = client_b
+        .create_chat(CreateChatParams {
+            title: "doomed".to_string(),
+            tags: vec![],
+        })
+        .await
+        .expect("createChat failed")
+        .chat_id;
+
+    // The monitor is built AFTER C exists, so its initial snapshot includes
+    // C — the delete below then races the snapshot's subscribe loop.
+    let client_a = ChatClient::connect(&url)
+        .await
+        .expect("monitor client connect failed");
+    client_a
+        .register_plugin(RegisterPluginParams {
+            plugin_id: "chat-monitor-test-a".to_string(),
+        })
+        .await
+        .expect("monitor client registration failed");
+    let monitor = client_a
+        .create_chat_monitor()
+        .await
+        .expect("monitor creation failed");
+    assert!(
+        monitor.get_chat_state(chat_c).await.is_some(),
+        "monitor snapshot must include the pre-existing chat"
+    );
+
+    // Delete, then subscribe immediately — no polling for the deletion
+    // event first, so the CHAT_NOT_FOUND branch stays likely.
+    client_b
+        .delete_chat(DeleteChatParams { chat_id: chat_c })
+        .await
+        .expect("deleteChat failed");
+    monitor
+        .subscribe_to_all_chats()
+        .await
+        .expect("subscribe_to_all_chats must tolerate a vanished chat");
+
+    // Post-condition: the monitor is still fully operational — chat D,
+    // created via B, must still arrive through the chats-list subscription.
+    let chat_d = client_b
+        .create_chat(CreateChatParams {
+            title: "aftermath".to_string(),
+            tags: vec![],
+        })
+        .await
+        .expect("createChat (D) failed")
+        .chat_id;
+    timeout(WAIT, async {
+        loop {
+            if monitor.get_chat_ids().await.contains(&chat_d) {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("monitor never learned about chat D after the deletion race");
+    assert!(monitor.get_chat_ids().await.contains(&chat_d));
+}
+
 /// Regression (sub-chats-improvements phase 5): the `ChatState` handed to
 /// `on_chat_state_change` — the sub-chat watcher's exact consumption path —
 /// carries the fresh tags after a tag swap followed by a message add.

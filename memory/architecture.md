@@ -52,6 +52,7 @@
 - Handles real-time event subscriptions and streaming
 - Typed plugin state methods: `update_plugin_state`, `remove_plugin_state`, `get_plugin_states`, `subscribe_plugin_states`, `unsubscribe_plugin_states`
 - `on_plugin_state_event(callback)`: single callback for both `pluginStateChanged`/`pluginStateRemoved`; returns a `CancellationToken` — dropping or cancelling it unsubscribes
+- `ChatMonitor.subscribe_to_all_chats` tolerates-and-skips per-chat subscribe failures (a chat deleted between snapshot and subscribe is dropped from tracked state instead of aborting the monitor)
 
 **rhd_app** (CLI tool):
 - Command-line interface for interacting with `rhd_chat_server`
