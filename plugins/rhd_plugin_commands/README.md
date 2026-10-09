@@ -2,7 +2,9 @@
 
 A plugin for the RHD chat system that executes slash-commands embedded at the
 start of queued user messages just before the AI completions plugin promotes
-them into the conversation, rewriting the queue accordingly.
+them into the conversation, rewriting the queue accordingly. It also
+publishes the command catalog (with descriptions) as the `commands:1` plugin
+state for consumers like the frontend autocomplete.
 
 ## Overview
 
@@ -34,9 +36,49 @@ The plugin is purely event-driven (no polling, no ChatMonitor):
   pending `preDrainQueue` events are handled like live ones. Re-parsing is
   safe: fully-stripped messages parse to no commands and pass through.
 
+## State Reporting
+
+The plugin publishes its command catalog as plugin state (once, right after
+`registerPlugin`):
+
+- **key**: `commands` · **format**: `json` · **schema**: `commands:1`
+- **content**: `{"commands":[…]}` with entries sorted by name (the YAML
+  `commands:` map is unordered; sorted output keeps the payload stable and
+  dedup friendly for merging consumers).
+- Command `description` = the first non-empty step description; omitted when
+  no step carries one. All `description` fields are optional.
+- Steps carry their definition only — type, `add`/`remove` (tag steps),
+  `role` (prompt steps), per-step `description`. Prompt file contents are
+  **never** included.
+- A bare-path shorthand command contributes a single
+  `{ "type": "prompt", "role": "user" }` step.
+
+```json
+{
+  "commands": [
+    {
+      "name": "example",
+      "description": "Insert the example prompt",
+      "steps": [
+        { "type": "chat_tags", "add": ["mcp_on"], "remove": [], "description": "Enable MCP" },
+        { "type": "message_tags", "add": [], "remove": [] },
+        { "type": "prompt", "role": "user", "description": "Insert the example prompt" }
+      ]
+    }
+  ]
+}
+```
+
+The config is static (loaded once at startup, never changed at runtime), so
+there is no tracker or refresh loop — one push is the whole report. The
+server keeps the state readable while the plugin is down ("last known"), so
+commands stay discoverable across restarts. A failed initial push is fatal
+for the plugin (same policy as the MCP status report).
+
 ## Events Emitted
 
-None.
+None (state updates go through `updatePluginState`, see
+[State Reporting](#state-reporting)).
 
 ## Commands
 
@@ -71,6 +113,27 @@ Step effects (executed per occurrence, in order):
 | `chat_tags`     | `updateChat(chatId, addTags, removeTags)` — additive/subtractive, idempotent |
 | `message_tags`  | `updateQueueMessage(messageId, addTags, removeTags)` on the carrying message |
 | `prompt`        | `addQueueMessage(chatId, role, content, tags=["commands:prompt:<name>"], beforeMessageId=<carrying message id>)` — inserted directly before the command message |
+
+### Step Descriptions
+
+Every tagged step spec (`chat_tags` / `message_tags` / `prompt`) accepts an
+optional `description` — a human-readable summary with no execution effect,
+surfaced per-step in the `commands:1` state (see
+[State Reporting](#state-reporting)). The bare-path shorthand cannot carry
+one:
+
+```yaml
+commands:
+  tags_example:
+    type: chat_tags
+    add: [mcp_on]
+    description: Enable MCP servers on this chat
+  prompt_example:
+    type: prompt
+    prompt: prompts/example.md
+    description: Insert the example prompt
+  bare: prompts/other.md        # shorthand — no description possible
+```
 
 Validation at startup (all failures abort with a clear error):
 
@@ -207,6 +270,7 @@ cargo test -p rhd_plugin_commands
 - `src/config.rs`: Strict config model, startup validation, prompt cache
 - `src/parser.rs`: Pure leading-command parser
 - `src/executor.rs`: Queue snapshot processing, step application, finalization
+- `src/state.rs`: `commands:1` state payload and one-shot push
 - `src/plugin.rs`: Plugin lifecycle and custom-event handling
 
 ## License

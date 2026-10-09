@@ -69,6 +69,7 @@ commands:
             &[ResolvedStep::ChatTags {
                 add: vec![s("mcp:common")],
                 remove: vec![s("pause")],
+                description: None,
             }][..]
         )
     );
@@ -79,6 +80,7 @@ commands:
                 name: s("prompt_example"),
                 role: s("user"),
                 content: "# Prompt one\n".to_string(),
+                description: None,
             }][..]
         )
     );
@@ -89,6 +91,7 @@ commands:
                 name: s("system_prompt_example"),
                 role: s("system"),
                 content: "For the Emperor!\n".to_string(),
+                description: None,
             }][..]
         )
     );
@@ -99,16 +102,19 @@ commands:
                 ResolvedStep::MessageTags {
                     add: vec![s("some_tag")],
                     remove: vec![],
+                    description: None,
                 },
                 ResolvedStep::Prompt {
                     name: s("multi_example"),
                     role: s("user"),
                     content: "# Prompt one\n".to_string(),
+                    description: None,
                 },
                 ResolvedStep::Prompt {
                     name: s("multi_example"),
                     role: s("user"),
                     content: "# Prompt two\n".to_string(),
+                    description: None,
                 },
             ][..]
         )
@@ -116,6 +122,114 @@ commands:
     // Unknown names resolve to nothing.
     assert!(!registry.has("nope"));
     assert_eq!(registry.steps("nope"), None);
+}
+
+#[test]
+fn test_load_config_step_descriptions() {
+    // Every tagged spec shape accepts an optional description; undescribed
+    // specs and the bare-path shorthand resolve to None.
+    let (dir, path) = temp_config(
+        r#"
+commands:
+  chat_described:
+    type: chat_tags
+    add: [mcp:common]
+    description: Enable MCP servers on this chat
+  msg_described:
+    type: message_tags
+    remove: [stale]
+    description: Drop the stale marker
+  prompt_described:
+    type: prompt
+    prompt: ./commands/prompt.md
+    description: Insert the example prompt
+  undescribed:
+    type: chat_tags
+    add: [some_tag]
+  bare: ./commands/prompt.md
+  mixed:
+    - type: chat_tags
+      add: [some_tag]
+    - type: prompt
+      prompt: ./commands/prompt.md
+      description: Second step description
+"#,
+    );
+    write_canonical_prompt_files(dir.path());
+
+    let registry = load_config(&path).unwrap();
+
+    assert_eq!(
+        registry.steps("chat_described"),
+        Some(
+            &[ResolvedStep::ChatTags {
+                add: vec![s("mcp:common")],
+                remove: vec![],
+                description: Some(s("Enable MCP servers on this chat")),
+            }][..]
+        )
+    );
+    assert_eq!(
+        registry.steps("msg_described"),
+        Some(
+            &[ResolvedStep::MessageTags {
+                add: vec![],
+                remove: vec![s("stale")],
+                description: Some(s("Drop the stale marker")),
+            }][..]
+        )
+    );
+    assert_eq!(
+        registry.steps("prompt_described"),
+        Some(
+            &[ResolvedStep::Prompt {
+                name: s("prompt_described"),
+                role: s("user"),
+                content: "# Prompt one\n".to_string(),
+                description: Some(s("Insert the example prompt")),
+            }][..]
+        )
+    );
+    assert_eq!(
+        registry.steps("undescribed"),
+        Some(
+            &[ResolvedStep::ChatTags {
+                add: vec![s("some_tag")],
+                remove: vec![],
+                description: None,
+            }][..]
+        )
+    );
+    assert_eq!(
+        registry.steps("bare"),
+        Some(
+            &[ResolvedStep::Prompt {
+                name: s("bare"),
+                role: s("user"),
+                content: "# Prompt one\n".to_string(),
+                description: None,
+            }][..]
+        )
+    );
+    // Per-step granularity: a described step does not leak onto its siblings.
+    assert_eq!(
+        registry.steps("mixed"),
+        Some(
+            &[
+                ResolvedStep::ChatTags {
+                    add: vec![s("some_tag")],
+                    remove: vec![],
+                    description: None,
+                },
+                ResolvedStep::Prompt {
+                    name: s("mixed"),
+                    role: s("user"),
+                    content: "# Prompt one\n".to_string(),
+                    description: Some(s("Second step description")),
+                },
+            ][..]
+        )
+    );
 }
 
 #[test]
@@ -264,10 +378,15 @@ fn test_load_config_spec_without_type() {
     let cases = [
         ("no type", "commands:\n  broken:\n    add: [some_tag]\n"),
         // deny_unknown_fields on CommandSpec must reject stray keys too,
-        // without tripping over the `type` tag itself.
+        // without tripping over the `type` tag itself — including
+        // description-lookalike typos.
         (
             "stray field",
             "commands:\n  broken:\n    type: chat_tags\n    addx: [some_tag]\n",
+        ),
+        (
+            "description typo",
+            "commands:\n  broken:\n    type: prompt\n    prompt: ./commands/prompt.md\n    descriptions: x\n",
         ),
     ];
 
@@ -309,6 +428,7 @@ fn test_load_config_paths_resolve_against_config_dir() {
                 name: s("rel"),
                 role: s("user"),
                 content: "relative content".to_string(),
+                description: None,
             }][..]
         )
     );
@@ -319,6 +439,7 @@ fn test_load_config_paths_resolve_against_config_dir() {
                 name: s("abs"),
                 role: s("user"),
                 content: "absolute content".to_string(),
+                description: None,
             }][..]
         )
     );

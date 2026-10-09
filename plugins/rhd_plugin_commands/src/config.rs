@@ -68,12 +68,18 @@ pub enum CommandSpec {
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+        /// Human-readable step summary, surfaced in the `commands:1` state.
+        #[serde(default)]
+        description: Option<String>,
     },
     MessageTags {
         #[serde(default)]
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+        /// Human-readable step summary, surfaced in the `commands:1` state.
+        #[serde(default)]
+        description: Option<String>,
     },
     Prompt {
         /// One of: user (default), system, assistant.
@@ -81,6 +87,9 @@ pub enum CommandSpec {
         role: String,
         /// Path to a markdown file; resolved against the config directory.
         prompt: String,
+        /// Human-readable step summary, surfaced in the `commands:1` state.
+        #[serde(default)]
+        description: Option<String>,
     },
 }
 
@@ -94,15 +103,18 @@ pub enum ResolvedStep {
     ChatTags {
         add: Vec<String>,
         remove: Vec<String>,
+        description: Option<String>,
     },
     MessageTags {
         add: Vec<String>,
         remove: Vec<String>,
+        description: Option<String>,
     },
     Prompt {
         name: String,
         role: String,
         content: String,
+        description: Option<String>,
     },
 }
 
@@ -126,6 +138,14 @@ impl CommandRegistry {
     /// The set of registered command names (input to `parser::parse`).
     pub fn names(&self) -> HashSet<String> {
         self.commands.keys().cloned().collect()
+    }
+
+    /// All registered commands as `(name, steps)` pairs, in unspecified
+    /// order — payload building sorts by name itself.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &[ResolvedStep])> {
+        self.commands
+            .iter()
+            .map(|(name, steps)| (name.as_str(), steps.as_slice()))
     }
 
     /// Number of registered commands.
@@ -200,22 +220,38 @@ fn resolve_step(
             name: name.to_string(),
             role: default_prompt_role(),
             content: read_prompt(prompt, name, config_dir)?,
+            // The bare-path shorthand has no place to carry a description.
+            description: None,
         }),
-        CommandStep::Spec(CommandSpec::ChatTags { add, remove }) => {
+        CommandStep::Spec(CommandSpec::ChatTags {
+            add,
+            remove,
+            description,
+        }) => {
             check_tags(name, add, remove)?;
             Ok(ResolvedStep::ChatTags {
                 add: add.clone(),
                 remove: remove.clone(),
+                description: description.clone(),
             })
         }
-        CommandStep::Spec(CommandSpec::MessageTags { add, remove }) => {
+        CommandStep::Spec(CommandSpec::MessageTags {
+            add,
+            remove,
+            description,
+        }) => {
             check_tags(name, add, remove)?;
             Ok(ResolvedStep::MessageTags {
                 add: add.clone(),
                 remove: remove.clone(),
+                description: description.clone(),
             })
         }
-        CommandStep::Spec(CommandSpec::Prompt { role, prompt }) => {
+        CommandStep::Spec(CommandSpec::Prompt {
+            role,
+            prompt,
+            description,
+        }) => {
             if !matches!(role.as_str(), "user" | "system" | "assistant") {
                 return Err(ConfigError::InvalidPromptRole {
                     name: name.to_string(),
@@ -226,6 +262,7 @@ fn resolve_step(
                 name: name.to_string(),
                 role: role.clone(),
                 content: read_prompt(prompt, name, config_dir)?,
+                description: description.clone(),
             })
         }
     }

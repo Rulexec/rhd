@@ -6,12 +6,13 @@
 //! messages, and rewrites the queue accordingly.
 //!
 //! Contains the config model, the pure command parser, the queue executor,
-//! and the plugin lifecycle.
+//! the plugin lifecycle, and the `commands:1` state report.
 
 pub mod config;
 pub mod executor;
 pub mod parser;
 pub mod plugin;
+pub mod state;
 
 /// Custom event handled by this plugin (emitted by rhd_plugin_ai_completions).
 pub const PRE_DRAIN_QUEUE_EVENT: &str = "ai_completions:preDrainQueue";
