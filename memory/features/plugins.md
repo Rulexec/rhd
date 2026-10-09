@@ -342,6 +342,8 @@ The `rhd_plugin_sub_chat` plugin lets the assistant delegate a self-contained ta
 - `rhd_sub_chat_status` — answers exactly `pending` or `completed` for a direct-child subchat, evaluated fresh on every call (a completed-then-reactivated subchat correctly reads `pending` again).
 - `rhd_sub_chat_await` — holds until a direct-child subchat completes, then returns its final assistant message content verbatim; an already-completed target is answered immediately.
 
+**Registration:** the three tools are registered for all existing chats at plugin startup (an eager pass over the monitor snapshot — a pre-existing idle chat does not wait for a state change) and at chat creation; a chat whose registration fails stays uninitialized and is retried on its next state change.
+
 **Answer contracts:**
 - "Completed" = the subchat is idle with a final answer: its last message is a finished, non-streaming assistant message with no tool calls, its queue is empty, and it carries neither `ai_completions:running` nor `ai_completions:error`.
 - A subchat parked on an error reads `pending` — and sync spawns/awaits on it stay parked — until an operator fixes the chat. There are no timeouts anywhere: un-sticking a hung subchat is deliberately an operator action, not a tool-side one.

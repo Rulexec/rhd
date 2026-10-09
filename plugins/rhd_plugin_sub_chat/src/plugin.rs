@@ -1,5 +1,6 @@
 //! Main plugin logic.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +31,10 @@ use crate::watcher::{self, Watcher};
 ///    between the two)
 /// 5. Process pending acks
 /// 6. Create chat monitor, subscribe to all chats
-/// 7. On every chat state change: register the three sub-chat tools once per chat
+/// 7. Register the three sub-chat tools once per chat: eagerly for every
+///    chat in the monitor's startup snapshot (which fires no callbacks),
+///    then on every chat state change (chats created later, addTools
+///    retries)
 /// 8. Subscribe to tool calls for the three tool names and handle
 ///    `rhd_sub_chat`: validate → two-phase activate the subchat (create
 ///    paused → reconcile queue → unpause) → async calls answer with the
@@ -131,7 +135,7 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
     tracing::info!("Subscribed to all chats");
 
     // Chats we already registered the tools for (avoids redundant addTools calls).
-    let initialized_chats = Arc::new(RwLock::new(std::collections::HashSet::new()));
+    let initialized_chats = Arc::new(RwLock::new(HashSet::new()));
 
     let client_for_chat = Arc::clone(&client);
     let templates_for_chat = Arc::clone(&templates);
@@ -146,41 +150,21 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
             // NEVER await inline in the monitor's dispatch path — spawn (see
             // memory/development.md "Event Callbacks Must Not Block").
             tokio::spawn(async move {
-                {
-                    let initialized = initialized_chats.read().await;
-                    if initialized.contains(&chat_id) {
-                        return;
-                    }
-                }
-
-                let tools: Vec<ToolDefinition> = match parse_tool_definitions(&templates) {
-                    Ok(tools) => tools,
-                    Err(e) => {
-                        tracing::error!(
-                            chat_id = chat_id,
-                            error = %e,
-                            "failed to parse tool definitions"
-                        );
-                        return;
-                    }
-                };
-
-                tracing::info!(chat_id = chat_id, "registering sub-chat tools");
-                if let Err(e) = client.add_tools(AddToolsParams { chat_id, tools }).await {
-                    tracing::error!(
-                        chat_id = chat_id,
-                        error = %e,
-                        "failed to register tools"
-                    );
-                    return; // retry on the next state change for this chat
-                }
-
-                let mut initialized = initialized_chats.write().await;
-                initialized.insert(chat_id);
-                tracing::info!(chat_id = chat_id, "sub-chat tools registered");
+                register_tools_for_chat(&client, &templates, &initialized_chats, chat_id).await;
             });
         })
         .await;
+
+    // Eager pass for pre-existing chats: the monitor's initial snapshot fires
+    // no callbacks, so idle chats would stay unregistered until their next
+    // state change — and the first state change is usually the first user
+    // message, racing ai_completions' request-time getTools. Registering
+    // everything up front removes the race without any coordination protocol.
+    // Concurrent state-change registrations for the same chat are harmless:
+    // the initialized set + server-side INSERT OR REPLACE make it idempotent.
+    for chat_id in chat_monitor.get_chat_ids().await {
+        register_tools_for_chat(&client, &templates, &initialized_chats, chat_id).await;
+    }
 
     // The shared answer-dedup guards and the completion watcher are built once
     // here: every answer path (spawn handler, watcher drain, Phase 6 recovery)
@@ -246,6 +230,42 @@ pub async fn run_plugin(server_url: &str, plugin_id: &str) -> Result<(), PluginE
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+/// Register the three sub-chat tools for `chat_id` unless already done.
+/// Shared by the live state-change callback and the eager startup pass —
+/// one registration path, one retry policy (a failed chat stays
+/// uninitialized and is retried on its next state change).
+async fn register_tools_for_chat(
+    client: &Arc<ChatClient>,
+    templates: &Arc<Templates>,
+    initialized_chats: &Arc<RwLock<HashSet<i64>>>,
+    chat_id: i64,
+) {
+    {
+        let initialized = initialized_chats.read().await;
+        if initialized.contains(&chat_id) {
+            return;
+        }
+    }
+
+    let tools: Vec<ToolDefinition> = match parse_tool_definitions(templates) {
+        Ok(tools) => tools,
+        Err(e) => {
+            tracing::error!(chat_id, error = %e, "failed to parse tool definitions");
+            return;
+        }
+    };
+
+    tracing::info!(chat_id, "registering sub-chat tools");
+    if let Err(e) = client.add_tools(AddToolsParams { chat_id, tools }).await {
+        tracing::error!(chat_id, error = %e, "failed to register tools");
+        return; // retry on the next state change for this chat
+    }
+
+    let mut initialized = initialized_chats.write().await;
+    initialized.insert(chat_id);
+    tracing::info!(chat_id, "sub-chat tools registered");
 }
 
 /// Parse the three embedded tool-definition templates into protocol types.

@@ -1,9 +1,10 @@
 //! Integration tests: the sub-chat plugin registers all three tools in
-//! every chat (per-chat registration on `chatCreated`).
+//! every chat — eagerly at startup for chats that already exist, and via
+//! `chatCreated` for chats created while it runs.
 
 use std::time::Duration;
 
-use rhd_chat_api::{CreateChatParams, GetToolsParams};
+use rhd_chat_api::{CreateChatParams, GetChatParams, GetToolsParams, UpdateChatParams};
 use rhd_chat_client::ChatClient;
 use tokio::time::{sleep, timeout};
 
@@ -108,6 +109,113 @@ async fn test_registers_three_tools_in_every_chat() {
             "tools must be registered under the plugin id (chat {chat_id})"
         );
     }
+
+    // A forced state change on an already-registered chat (tag update)
+    // must not double-register: the initialized set short-circuits the
+    // state-change callback, so each tool is still listed exactly once.
+    client
+        .update_chat(UpdateChatParams {
+            chat_id: chat_a,
+            title: None,
+            add_tags: vec!["state-change-nudge".to_string()],
+            remove_tags: vec![],
+        })
+        .await
+        .expect("update chat a failed");
+
+    // Wait for the update to become observable — the ChatsList broadcast
+    // that drives the plugin's state-change callback is emitted with it.
+    let result = timeout(Duration::from_secs(10), async {
+        loop {
+            let chat = client
+                .get_chat(GetChatParams {
+                    chat_id: chat_a,
+                    if_version_higher_than: None,
+                })
+                .await
+                .expect("getChat failed");
+            if chat.chat.tags.iter().any(|t| t == "state-change-nudge") {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "tag update on chat {chat_a} never became visible"
+    );
+
+    let tools = client
+        .get_tools(GetToolsParams { chat_id: chat_a })
+        .await
+        .expect("getTools failed")
+        .tools;
+    let mut names: Vec<_> = tools
+        .iter()
+        .map(|t| t.tool.function.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names, expected_sorted,
+        "state change must not double-register tools for chat {chat_a}"
+    );
+
+    plugin_handle.abort();
+}
+
+/// A chat that exists BEFORE the plugin starts — and is never touched
+/// afterwards — still ends up with the three tools: the eager startup
+/// pass registers every chat in the monitor's snapshot, so no state
+/// change is needed. Before that pass, a pre-existing idle chat only
+/// registered on its next state change (usually its first user message,
+/// racing ai_completions' request-time getTools).
+#[tokio::test]
+async fn pre_existing_idle_chat_gets_tools_without_state_change() {
+    let port = start_test_server().await;
+    let url = format!("ws://127.0.0.1:{}/", port);
+
+    // Chat A exists before the plugin starts...
+    let client = ChatClient::connect(&url)
+        .await
+        .expect("client connect failed");
+    let chat_a = client
+        .create_chat(CreateChatParams {
+            title: "pre-existing".to_string(),
+            tags: vec![],
+        })
+        .await
+        .expect("create chat a failed")
+        .chat_id;
+    // ...and is never touched again: no messages, no tag updates, nothing.
+
+    let plugin_url = url.clone();
+    let plugin_handle = tokio::spawn(async move {
+        rhd_plugin_sub_chat::plugin::run_plugin(&plugin_url, "rhd_plugin_sub_chat").await
+    });
+    sleep(Duration::from_millis(500)).await;
+    assert!(!plugin_handle.is_finished(), "plugin must keep running");
+
+    // Polling getTools is a pure read — it never fires a chat state
+    // change, so the tools can only come from the eager startup pass.
+    // Before this phase this poll ran out its full timeout: A registered
+    // only on its first state change, which never came.
+    wait_for_tools(&client, chat_a).await;
+
+    // Exactly the three tool names, nothing more.
+    let mut expected_sorted = EXPECTED_TOOLS.to_vec();
+    expected_sorted.sort();
+    let tools = client
+        .get_tools(GetToolsParams { chat_id: chat_a })
+        .await
+        .expect("getTools failed")
+        .tools;
+    let mut names: Vec<_> = tools
+        .iter()
+        .map(|t| t.tool.function.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, expected_sorted, "unexpected tool set for chat {chat_a}");
 
     plugin_handle.abort();
 }
