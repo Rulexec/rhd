@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use rhd_chat_api::{GetChatParams, ListChatsParams, Message};
+use rhd_chat_api::{GetChatParams, GetChatResult, ListChatsParams, Message};
 
 use crate::client::ChatClient;
 use crate::error::ClientError;
@@ -20,6 +20,19 @@ pub struct ChatState {
     pub tags: Vec<String>,
     /// Last known version of the chat. Used to detect missed events.
     pub version: i64,
+}
+
+/// Overlay a fresh `getChat` result onto a tracked chat state. EVERY mutable
+/// field is taken from the fetch — messages, queue count, version AND tags.
+/// Tags are part of completion predicates downstream (e.g. the sub-chat
+/// watcher's `ai_completions:running`/`error` gate), so a refetch that skips
+/// them can freeze a stale gate value forever if a chatUpdated event was
+/// missed. Pure: no locks, no client calls.
+fn apply_fetch(state: &mut ChatState, result: &GetChatResult) {
+    state.messages = result.messages.clone();
+    state.queued_messages_count = result.queued_messages_count;
+    state.tags = result.chat.tags.clone();
+    state.version = result.chat.version;
 }
 
 /// Monitor that tracks chats and their state.
@@ -78,7 +91,7 @@ impl ChatMonitor {
                                 chat_id,
                                 messages: chat_result.messages,
                                 queued_messages_count: chat_result.queued_messages_count,
-                                tags: data.chat.tags.clone(),
+                                tags: chat_result.chat.tags.clone(),
                                 version: chat_result.chat.version,
                             };
                             states.write().await.insert(chat_id, state.clone());
@@ -99,7 +112,7 @@ impl ChatMonitor {
                                     chat_id,
                                     messages: latest_chat_result.messages,
                                     queued_messages_count: latest_chat_result.queued_messages_count,
-                                    tags: data.chat.tags.clone(),
+                                    tags: latest_chat_result.chat.tags.clone(),
                                     version: latest_chat_result.chat.version,
                                 };
                                 states.write().await.insert(chat_id, state.clone());
@@ -170,9 +183,7 @@ impl ChatMonitor {
                                             {
                                                 let mut states_write = states.write().await;
                                                 if let Some(state) = states_write.get_mut(&chat_id) {
-                                                    state.messages = chat_result.messages;
-                                                    state.queued_messages_count = chat_result.queued_messages_count;
-                                                    state.version = chat_result.chat.version;
+                                                    apply_fetch(state, &chat_result);
                                                     
                                                     // Notify callbacks about state change
                                                     let cbs = callbacks.read().await;
@@ -209,9 +220,7 @@ impl ChatMonitor {
                                             {
                                                 let mut states = states.write().await;
                                                 if let Some(state) = states.get_mut(&chat_id) {
-                                                    state.messages = chat_result.messages;
-                                                    state.queued_messages_count = chat_result.queued_messages_count;
-                                                    state.version = chat_result.chat.version;
+                                                    apply_fetch(state, &chat_result);
                                                     
                                                     // Notify callbacks about state change
                                                     let cbs = callbacks.read().await;
@@ -242,7 +251,7 @@ impl ChatMonitor {
                                 chat_id: data.chat.id,
                                 messages: chat_result.messages,
                                 queued_messages_count: chat_result.queued_messages_count,
-                                tags: data.chat.tags,
+                                tags: chat_result.chat.tags,
                                 version: chat_result.chat.version,
                             };
                             states.write().await.insert(data.chat.id, state.clone());
@@ -369,9 +378,7 @@ impl ChatMonitor {
                         {
                             let mut states_write = states.write().await;
                             if let Some(state) = states_write.get_mut(&chat_id) {
-                                state.messages = chat_result.messages;
-                                state.queued_messages_count = chat_result.queued_messages_count;
-                                state.version = chat_result.chat.version;
+                                apply_fetch(state, &chat_result);
                                 
                                 // Notify callbacks about state change
                                 let cbs = callbacks.read().await;
@@ -407,9 +414,7 @@ impl ChatMonitor {
                         {
                             let mut states = states.write().await;
                             if let Some(state) = states.get_mut(&chat_id) {
-                                state.messages = chat_result.messages;
-                                state.queued_messages_count = chat_result.queued_messages_count;
-                                state.version = chat_result.chat.version;
+                                apply_fetch(state, &chat_result);
                                 
                                 // Notify callbacks about state change
                                 let cbs = callbacks.read().await;
@@ -474,5 +479,86 @@ impl ChatMonitor {
         F: Fn(i64) + Send + Sync + 'static,
     {
         self.removed_callbacks.write().await.push(Box::new(callback));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhd_chat_api::Chat;
+
+    fn message(id: i64, chat_id: i64, content: &str) -> Message {
+        Message {
+            id,
+            chat_id,
+            role: "user".to_string(),
+            content: content.to_string(),
+            tool_call_id: None,
+            created_at: "2026-08-20T18:00:00Z".parse().unwrap(),
+            reasoning_content: None,
+            tags: vec![],
+            is_finished: true,
+            is_streaming: false,
+            tool_calls: vec![],
+        }
+    }
+
+    fn fetch_result(version: i64, tags: Vec<&str>, contents: &[&str]) -> GetChatResult {
+        GetChatResult {
+            chat: Chat {
+                id: 7,
+                title: "monitored".to_string(),
+                created_at: "2026-08-20T18:00:00Z".parse().unwrap(),
+                updated_at: "2026-08-20T18:30:00Z".parse().unwrap(),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                version,
+            },
+            messages: contents
+                .iter()
+                .enumerate()
+                .map(|(i, content)| message(100 + i as i64, 7, content))
+                .collect(),
+            queued_messages_count: 4,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn apply_fetch_takes_every_field_from_the_fetch() {
+        let mut state = ChatState {
+            chat_id: 7,
+            messages: vec![message(1, 7, "stale")],
+            queued_messages_count: 1,
+            tags: vec!["old:tag".to_string()],
+            version: 3,
+        };
+        let result = fetch_result(9, vec!["t:2"], &["m1", "m2"]);
+
+        apply_fetch(&mut state, &result);
+
+        assert_eq!(state.messages, result.messages);
+        assert_eq!(state.queued_messages_count, result.queued_messages_count);
+        assert_eq!(state.tags, result.chat.tags);
+        assert_eq!(state.version, result.chat.version);
+        // Immutable identity is untouched.
+        assert_eq!(state.chat_id, 7);
+    }
+
+    #[test]
+    fn apply_fetch_drops_stale_running_tag() {
+        // A missed chatUpdated left a completion-gate tag behind; the next
+        // refetch must clear it, not preserve it.
+        let mut state = ChatState {
+            chat_id: 7,
+            messages: vec![],
+            queued_messages_count: 0,
+            tags: vec!["ai_completions:running".to_string()],
+            version: 5,
+        };
+
+        apply_fetch(&mut state, &fetch_result(6, vec!["other"], &["done"]));
+
+        assert!(!state.tags.contains(&"ai_completions:running".to_string()));
+        assert_eq!(state.tags, vec!["other".to_string()]);
     }
 }

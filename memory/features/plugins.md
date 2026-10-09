@@ -26,7 +26,7 @@ Plugins are external applications that extend the RHD chat system's functionalit
 Plugins can use built-in monitors from `rhd_chat_client`:
 
 - **PluginsMonitor**: Tracks all registered plugins (active and inactive), manages custom event acknowledgments, provides wait logic for coordination. Acknowledgment recording is wired automatically when the monitor is created — plugins do not need to subscribe to `customEventAcknowledged` themselves.
-- **ChatMonitor**: Tracks chats and their state (messages, queue count, tags), detects trigger conditions, provides methods to query chat state. Notifies registered callbacks whenever a chat's state changes, so plugins can react to events instead of polling.
+- **ChatMonitor**: Tracks chats and their state (messages, queue count, tags), detects trigger conditions, provides methods to query chat state. Notifies registered callbacks whenever a chat's state changes, so plugins can react to events instead of polling. The tracked state is authoritative from the latest `getChat` refetch — every refresh (chat creation, chatUpdated, and any message/queue event) re-reads all mutable fields, tags included, so a missed `chatUpdated` self-heals on the chat's next event.
 
 These monitors are reusable by any plugin and handle subscription management automatically.
 
