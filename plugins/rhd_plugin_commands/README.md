@@ -238,6 +238,9 @@ children:
 
 ## Dependencies
 
+- **rhd_commands_parser**: shared zero-dependency parser crate, re-exported
+  as this plugin's `parser` module (see
+  [Code Structure](#code-structure)).
 - **rhd_chat_client / rhd_chat_api**: server connection and queue operations
   (requires the positional `addQueueMessage` `beforeMessageId` support).
 - **rhd_plugin_ai_completions**: emits the `ai_completions:preDrainQueue`
@@ -268,7 +271,10 @@ cargo test -p rhd_plugin_commands
 - `src/main.rs`: Entry point with CLI argument parsing
 - `src/lib.rs`: Module exports, event-name constant, `prompt_tag()`
 - `src/config.rs`: Strict config model, startup validation, prompt cache
-- `src/parser.rs`: Pure leading-command parser
+- `parser` (re-export): pure leading-command parser from the shared
+  [`packages/rhd_commands_parser`](../../packages/rhd_commands_parser)
+  crate — the single source of truth for the slash-command grammar, also
+  compiled to WASM for the frontend autocomplete
 - `src/executor.rs`: Queue snapshot processing, step application, finalization
 - `src/state.rs`: `commands:1` state payload and one-shot push
 - `src/plugin.rs`: Plugin lifecycle and custom-event handling

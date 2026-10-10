@@ -1436,6 +1436,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhd_commands_parser"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rhd_db"
 version = "0.1.0"
 dependencies = [
@@ -1520,6 +1527,7 @@ dependencies = [
  "rhd_chat_api",
  "rhd_chat_client",
  "rhd_chat_server",
+ "rhd_commands_parser",
  "rhd_db",
  "rhd_mock_ai_provider",
  "rhd_plugin_ai_completions",

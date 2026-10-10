@@ -1,0 +1,16 @@
+[package]
+name = "rhd_commands_parser"
+version = "0.1.0"
+edition = "2021"
+description = "Shared slash-command grammar for the RHD commands plugin and the frontend autocomplete"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# wasm-bindgen surface for the frontend (see src/wasm.rs); never enabled by
+# the native/plugin build.
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { workspace = true, optional = true }

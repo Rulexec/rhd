@@ -56,3 +56,16 @@ run = ["find packages -name '*.rs' -type f -exec wc -l {} + | sort -rn | awk '$1
 
 [tasks.check-large-files]
 depends = ["check-large-files-backend"]
+
+[tasks.build-commands-wasm]
+description = "rebuild the committed commands-parser wasm artifact in frontend/src/lib/wasm/commands-parser (requires `rustup target add wasm32-unknown-unknown` and wasm-pack); change parser -> run this -> commit the artifact"
+run = [
+    # NOTE (wasm-pack 0.15): wasm-pack's own flags must come BEFORE the cargo
+    # passthrough options — anything after `--features` is treated as extra
+    # cargo args, and a `--target web` there gets reinterpreted as a rustc
+    # target triple (`rustup target add web` fails).
+    "wasm-pack build packages/rhd_commands_parser --target web --out-dir ../../frontend/src/lib/wasm/commands-parser --features wasm",
+    # wasm-pack drops a `.gitignore` with `*` into the out-dir (it assumes the
+    # pkg is NOT meant to be committed); remove it so the artifact stays tracked.
+    "rm -f frontend/src/lib/wasm/commands-parser/.gitignore",
+]
