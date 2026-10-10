@@ -35,13 +35,40 @@ fn apply_fetch(state: &mut ChatState, result: &GetChatResult) {
     state.version = result.chat.version;
 }
 
+/// Notify state-change callbacks for a chat.
+///
+/// The read guard is acquired and dropped inside this function — it must
+/// NEVER be held across an await or re-acquired while still held. Tokio's
+/// RwLock is write-preferring: a second `read()` taken while a writer is
+/// pending (e.g. a plugin registering a callback via `on_chat_state_change`
+/// during startup) queues behind that writer, and the writer waits for the
+/// first guard to drop. If the first guard's scope spans the second
+/// acquisition — as it did in the `chatCreated` handler, where it reached
+/// across `subscribe_chat`/`get_chat` awaits — both tasks deadlock
+/// permanently. This helper makes the correct scoping structural.
+async fn notify_state_change(
+    callbacks: &StateChangeCallbacks,
+    chat_id: i64,
+    state: &ChatState,
+) {
+    let cbs = callbacks.read().await;
+    for cb in cbs.iter() {
+        cb(chat_id, state.clone());
+    }
+}
+
+/// Registered `on_chat_state_change` callbacks.
+type StateChangeCallbacks = Arc<
+    RwLock<Vec<Box<dyn Fn(i64, ChatState) + Send + Sync + 'static>>>,
+>;
+
 /// Monitor that tracks chats and their state.
 pub struct ChatMonitor {
     client: Arc<ChatClient>,
     chat_states: Arc<RwLock<HashMap<i64, ChatState>>>,
     _chats_list_token: CancellationToken,
     chat_tokens: Arc<RwLock<Vec<CancellationToken>>>,
-    state_change_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64, ChatState) + Send + Sync + 'static>>>>,
+    state_change_callbacks: StateChangeCallbacks,
     removed_callbacks: Arc<RwLock<Vec<Box<dyn Fn(i64) + Send + Sync + 'static>>>>,
 }
 
@@ -95,16 +122,11 @@ impl ChatMonitor {
                                 version: chat_result.chat.version,
                             };
                             states.write().await.insert(chat_id, state.clone());
-                            
-                            // Notify callbacks about state change
-                            let cbs = callbacks.read().await;
-                            for cb in cbs.iter() {
-                                cb(chat_id, state.clone());
-                            }
-                            
+                            notify_state_change(&callbacks, chat_id, &state).await;
+
                             // Tell server to send events for this chat
                             let _ = client.subscribe_chat(rhd_chat_api::SubscribeChatParams { chat_id }).await;
-                            
+
                             // Fetch chat state again after subscribing to catch any changes
                             // that happened between the initial get_chat and subscribe
                             if let Ok(latest_chat_result) = client.get_chat(GetChatParams { chat_id, if_version_higher_than: None }).await {
@@ -116,12 +138,7 @@ impl ChatMonitor {
                                     version: latest_chat_result.chat.version,
                                 };
                                 states.write().await.insert(chat_id, state.clone());
-                                
-                                // Notify callbacks about state change
-                                let cbs = callbacks.read().await;
-                                for cb in cbs.iter() {
-                                    cb(chat_id, state.clone());
-                                }
+                                notify_state_change(&callbacks, chat_id, &state).await;
                             }
                             
                             // Subscribe to the new chat's events
@@ -184,12 +201,7 @@ impl ChatMonitor {
                                                 let mut states_write = states.write().await;
                                                 if let Some(state) = states_write.get_mut(&chat_id) {
                                                     apply_fetch(state, &chat_result);
-                                                    
-                                                    // Notify callbacks about state change
-                                                    let cbs = callbacks.read().await;
-                                                    for cb in cbs.iter() {
-                                                        cb(chat_id, state.clone());
-                                                    }
+                                                    notify_state_change(&callbacks, chat_id, state).await;
                                                 }
                                             }
                                             return;
@@ -221,12 +233,7 @@ impl ChatMonitor {
                                                 let mut states = states.write().await;
                                                 if let Some(state) = states.get_mut(&chat_id) {
                                                     apply_fetch(state, &chat_result);
-                                                    
-                                                    // Notify callbacks about state change
-                                                    let cbs = callbacks.read().await;
-                                                    for cb in cbs.iter() {
-                                                        cb(chat_id, state.clone());
-                                                    }
+                                                    notify_state_change(&callbacks, chat_id, state).await;
                                                 }
                                             }
                                         }
@@ -255,12 +262,7 @@ impl ChatMonitor {
                                 version: chat_result.chat.version,
                             };
                             states.write().await.insert(data.chat.id, state.clone());
-                            
-                            // Notify callbacks about state change
-                            let cbs = callbacks.read().await;
-                            for cb in cbs.iter() {
-                                cb(data.chat.id, state.clone());
-                            }
+                            notify_state_change(&callbacks, data.chat.id, &state).await;
                         }
                     }
                     ChatsListEvent::ChatDeleted(data) => {
@@ -394,12 +396,7 @@ impl ChatMonitor {
                             let mut states_write = states.write().await;
                             if let Some(state) = states_write.get_mut(&chat_id) {
                                 apply_fetch(state, &chat_result);
-                                
-                                // Notify callbacks about state change
-                                let cbs = callbacks.read().await;
-                                for cb in cbs.iter() {
-                                    cb(chat_id, state.clone());
-                                }
+                                notify_state_change(&callbacks, chat_id, state).await;
                             }
                         }
                         return;
@@ -430,12 +427,7 @@ impl ChatMonitor {
                             let mut states = states.write().await;
                             if let Some(state) = states.get_mut(&chat_id) {
                                 apply_fetch(state, &chat_result);
-                                
-                                // Notify callbacks about state change
-                                let cbs = callbacks.read().await;
-                                for cb in cbs.iter() {
-                                    cb(chat_id, state.clone());
-                                }
+                                notify_state_change(&callbacks, chat_id, state).await;
                             }
                         }
                     }
