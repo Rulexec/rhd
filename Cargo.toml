@@ -8,6 +8,7 @@ members = [
     "packages/rhd_chat_api",
     "packages/rhd_chat_server",
     "packages/rhd_chat_client",
+    "packages/rhd_commands_parser",
     "packages/rhd_app",
     "plugins/rhd_plugin_ai_completions",
     "plugins/rhd_plugin_system_prompt",
@@ -40,3 +41,4 @@ async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 exponential-backoff = "2.1.0"
+wasm-bindgen = "0.2"

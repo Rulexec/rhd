@@ -35,7 +35,7 @@ pub struct ParsedCommands {
 ///
 /// ```
 /// use std::collections::HashSet;
-/// use rhd_plugin_commands::parser::{parse, ParsedCommands};
+/// use rhd_commands_parser::parser::{parse, ParsedCommands};
 ///
 /// let registry: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
 ///

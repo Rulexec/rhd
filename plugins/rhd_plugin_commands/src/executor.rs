@@ -74,7 +74,7 @@ async fn apply_step(
     step: &ResolvedStep,
 ) -> Result<(), ExecutionError> {
     match step {
-        ResolvedStep::ChatTags { add, remove } => {
+        ResolvedStep::ChatTags { add, remove, .. } => {
             client
                 .update_chat(UpdateChatParams {
                     chat_id,
@@ -85,7 +85,7 @@ async fn apply_step(
                 .await
                 .map_err(|e| ExecutionError::ChatTags(e.to_string()))?;
         }
-        ResolvedStep::MessageTags { add, remove } => {
+        ResolvedStep::MessageTags { add, remove, .. } => {
             client
                 .update_queue_message(UpdateQueueMessageParams {
                     message_id,
@@ -102,6 +102,7 @@ async fn apply_step(
             name,
             role,
             content,
+            ..
         } => {
             // Insert directly before the carrying message. Repeats before the
             // same anchor stay in config order (Phase 1 semantics).
@@ -243,16 +244,19 @@ mod tests {
                     ResolvedStep::MessageTags {
                         add: vec![s("some_tag")],
                         remove: vec![],
+                        description: None,
                     },
                     ResolvedStep::Prompt {
                         name: s("multi_example"),
                         role: s("user"),
                         content: "one\n".to_string(),
+                        description: None,
                     },
                     ResolvedStep::Prompt {
                         name: s("multi_example"),
                         role: s("user"),
                         content: "two\n".to_string(),
+                        description: None,
                     },
                 ][..]
             )

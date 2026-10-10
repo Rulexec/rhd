@@ -2,6 +2,13 @@ import { makeAutoObservable, flowResult } from 'mobx';
 import { yieldPromise } from '../util/async.js';
 import type { ChatApi } from '../lib/api/ChatApi.js';
 import type { Chat } from '../lib/api/schemas.js';
+import {
+  ancestorIds,
+  buildChatTree,
+  isStructuralTag,
+  parentTagId,
+  type ChatTreeNode
+} from '../lib/chatTree.js';
 
 /**
  * MobX store for chat list management.
@@ -22,6 +29,15 @@ export class ChatsListStore {
 
   /** Raw (unsorted) chat list. Public so MobX can observe it. */
   _chats: Chat[] = [];
+
+  /**
+   * Root chat ids whose trees should render expanded: populated when a
+   * sub-chat is created live (chatCreated with a `parent:` tag) so its
+   * ancestor chain auto-expands. Session-only UI hint, monotonic per store
+   * lifetime — manual collapse in the component wins over this set.
+   * Public so MobX can observe it (observable set).
+   */
+  autoExpandIds: Set<number> = new Set();
 
   loading: boolean = false;
   error: string | null = null;
@@ -48,13 +64,25 @@ export class ChatsListStore {
   }
 
   /**
+   * Chat hierarchy built from sub-chat `parent:` / `root:` tags.
+   * Roots sorted by subtree max updatedAt DESC; children by id ASC.
+   */
+  get chatTree(): ChatTreeNode[] {
+    return buildChatTree(this._chats);
+  }
+
+  /**
    * Get all unique tags across all chats (for suggestions).
+   * Structural sub-chat tags (`parent:*`, `root:*`, `sub_chat:call:*`) are
+   * internal metadata and excluded.
    */
   get allTags(): string[] {
     const tagSet = new Set<string>();
     for (const chat of this._chats) {
       for (const tag of chat.tags) {
-        tagSet.add(tag);
+        if (!isStructuralTag(tag)) {
+          tagSet.add(tag);
+        }
       }
     }
     return Array.from(tagSet).sort();
@@ -180,6 +208,7 @@ export class ChatsListStore {
       this.#cleanupEvents = null;
     }
     this._chats = [];
+    this.autoExpandIds = new Set();
     this.loading = false;
     this.error = null;
   }
@@ -193,6 +222,16 @@ export class ChatsListStore {
       this._chats = this._chats.map(c => c.id === chat.id ? chat : c);
     } else {
       this._chats = [...this._chats, chat];
+    }
+
+    // A live-spawned sub-chat auto-expands its ancestor chain so the user
+    // sees it appear (session-based default; manual collapse still wins in
+    // the component). Ancestors only — expanding them reveals the child.
+    if (parentTagId(chat.tags) !== null) {
+      const byId = new Map(this._chats.map(c => [c.id, c] as const));
+      for (const ancestorId of ancestorIds(chat, byId)) {
+        this.autoExpandIds.add(ancestorId);
+      }
     }
   }
 

@@ -2,6 +2,8 @@
   import { flowResult } from 'mobx';
   import { getAppStore } from '../../context.js';
   import { mobxObservable } from '../../util/mobxObservable.svelte.js';
+  import { flattenChatTree } from '../chatTree.js';
+  import ChatListItem from './ChatListItem.svelte';
   import ConfirmModal from './ConfirmModal.svelte';
   import commonStyles from '../styles/common.module.css';
 
@@ -22,21 +24,50 @@
 
   // Bridge MobX observables to Svelte reactivity.
   // mobxObservable returns a getter and must be invoked at component top level.
-  const chatsGetter = mobxObservable(() => chatsListStore.chats);
   const hasChatsGetter = mobxObservable(() => chatsListStore.hasChats);
   const chatsLoadingGetter = mobxObservable(() => chatsListStore.loading);
   const chatsErrorGetter = mobxObservable(() => chatsListStore.error);
   const isConnectedGetter = mobxObservable(() => appStore.connection.isConnected);
+  const chatTreeGetter = mobxObservable(() => chatsListStore.chatTree);
+  const autoExpandGetter = mobxObservable(() => chatsListStore.autoExpandIds);
 
-  let chats = $derived(chatsGetter());
   let hasChats = $derived(hasChatsGetter());
   let chatsLoading = $derived(chatsLoadingGetter());
   let chatsError = $derived(chatsErrorGetter());
   let isConnected = $derived(isConnectedGetter());
+  let chatTree = $derived(chatTreeGetter());
+  let autoExpandIds = $derived(autoExpandGetter());
+
+  // Session-only expansion state (D4): all roots collapsed on load. The store's
+  // autoExpandIds grows when a sub-chat is spawned live; the latest manual
+  // action on a root wins (D5) — manualExpanded/manualCollapsed are updated
+  // exclusively in handleToggle.
+  let manualExpanded = $state(new Set<number>());
+  let manualCollapsed = $state(new Set<number>());
+
+  let effectiveExpanded = $derived(
+    new Set([...manualExpanded, ...autoExpandIds].filter(id => !manualCollapsed.has(id)))
+  );
+
+  let rows = $derived(flattenChatTree(chatTree, effectiveExpanded));
 
   let showDeleteAllModal: boolean = $state(false);
   let isCreating: boolean = $state(false);
   let isDeleting: boolean = $state(false);
+
+  function isExpanded(chatId: number): boolean {
+    return effectiveExpanded.has(chatId);
+  }
+
+  function handleToggle(chatId: number): void {
+    const expanded = effectiveExpanded.has(chatId);
+    manualCollapsed = new Set(
+      expanded ? [...manualCollapsed, chatId] : [...manualCollapsed].filter(id => id !== chatId)
+    );
+    manualExpanded = new Set(
+      expanded ? [...manualExpanded].filter(id => id !== chatId) : [...manualExpanded, chatId]
+    );
+  }
 
   async function handleCreateChat() {
     if (!isConnected) {
@@ -82,21 +113,6 @@
   function handleChatClick(chatId: number) {
     dispatch('chatSelect', { chatId });
   }
-
-  function formatTime(dateString: string): string {
-    const date = new Date(dateString);
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const diffMins = Math.floor(diffMs / 60000);
-    const diffHours = Math.floor(diffMs / 3600000);
-    const diffDays = Math.floor(diffMs / 86400000);
-
-    if (diffMins < 1) return 'just now';
-    if (diffMins < 60) return `${diffMins}m ago`;
-    if (diffHours < 24) return `${diffHours}h ago`;
-    if (diffDays < 7) return `${diffDays}d ago`;
-    return date.toLocaleDateString();
-  }
 </script>
 
 <div class="chat-list">
@@ -125,32 +141,14 @@
     </div>
   {:else}
     <ul class="{commonStyles['list']} chat-list-items">
-      {#each chats as chat (chat.id)}
-        <li
-          class="{commonStyles['list-item']} {selectedChatId === chat.id ? commonStyles['active'] : ''}"
-          onclick={() => handleChatClick(chat.id)}
-          onkeydown={(e) => e.key === 'Enter' && handleChatClick(chat.id)}
-          role="button"
-          tabindex="0"
-          aria-selected={selectedChatId === chat.id}
-        >
-          <div class="chat-item-content">
-            <div class="chat-item-title truncate">{chat.title}</div>
-            <div class="chat-item-meta">
-              <span class="text-muted text-sm">{formatTime(chat.updatedAt)}</span>
-              {#if chat.tags.length > 0}
-                <div class="chat-item-tags">
-                  {#each chat.tags.slice(0, 2) as tag}
-                    <span class={commonStyles['tag']}>{tag}</span>
-                  {/each}
-                  {#if chat.tags.length > 2}
-                    <span class="text-muted text-sm">+{chat.tags.length - 2}</span>
-                  {/if}
-                </div>
-              {/if}
-            </div>
-          </div>
-        </li>
+      {#each rows as row (row.chat.id)}
+        <ChatListItem
+          {row}
+          selected={selectedChatId === row.chat.id}
+          expanded={isExpanded(row.chat.id)}
+          onChatClick={handleChatClick}
+          onToggle={handleToggle}
+        />
       {/each}
     </ul>
   {/if}
@@ -232,33 +230,6 @@
   .chat-list-items {
     flex: 1;
     overflow-y: auto;
-  }
-
-  .chat-item-content {
-    display: flex;
-    flex-direction: column;
-    gap: var(--spacing-xs);
-  }
-
-  .chat-item-title {
-    font-weight: 500;
-    font-size: var(--font-size-sm);
-  }
-
-  .chat-item-meta {
-    display: flex;
-    align-items: center;
-    gap: var(--spacing-sm);
-  }
-
-  .chat-item-tags {
-    display: flex;
-    gap: var(--spacing-xs);
-    align-items: center;
-  }
-
-  .text-sm {
-    font-size: var(--font-size-xs);
   }
 
   .chat-list-footer {

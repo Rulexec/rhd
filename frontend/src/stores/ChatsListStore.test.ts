@@ -185,6 +185,95 @@ describe('ChatsListStore', () => {
     expect(store.chats).toEqual([]);
   });
 
+  describe('chatTree getter', () => {
+    it('should return a flat tree ordered by updatedAt DESC for tag-less chats', async () => {
+      const chat1: Chat = { ...mockChat, id: 1, updatedAt: '2024-01-01T00:00:00Z' };
+      const chat2: Chat = { ...mockChat, id: 2, updatedAt: '2024-01-02T00:00:00Z' };
+
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [chat1, chat2] });
+      await store.loadChats();
+
+      const tree = store.chatTree;
+      expect(tree.map(node => node.chat.id)).toEqual([2, 1]);
+      expect(tree.every(node => node.children.length === 0)).toBe(true);
+    });
+
+    it('should nest sub-chats under their parents', async () => {
+      const root: Chat = { ...mockChat, id: 1, tags: ['root:1'] };
+      const child: Chat = { ...mockChat, id: 2, tags: ['parent:1', 'root:1'] };
+
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [root, child] });
+      await store.loadChats();
+
+      const tree = store.chatTree;
+      expect(tree.map(node => node.chat.id)).toEqual([1]);
+      expect(tree[0]!.children.map(node => node.chat.id)).toEqual([2]);
+    });
+  });
+
+  describe('autoExpandIds', () => {
+    function captureCreatedHandler() {
+      let handler: ChatListEventHandlers['onChatCreated'];
+      vi.mocked(mockChatApi.onChatListEvents).mockImplementation((handlers) => {
+        handler = handlers.onChatCreated;
+        return () => {};
+      });
+      return () => handler!;
+    }
+
+    it('should stay empty when a root chat is created', async () => {
+      const getHandler = captureCreatedHandler();
+      await store.init();
+
+      getHandler()({ chat: { ...mockChat, id: 3 }, chatVersion: 1 });
+
+      expect(store.autoExpandIds.size).toBe(0);
+    });
+
+    it('should add the ancestor chain when a sub-chat is created live', async () => {
+      const root: Chat = { ...mockChat, id: 1, tags: ['root:1'] };
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [root] });
+      const getHandler = captureCreatedHandler();
+      await store.init();
+
+      const subChat: Chat = { ...mockChat, id: 2, tags: ['parent:1', 'root:1'] };
+      getHandler()({ chat: subChat, chatVersion: 1 });
+
+      expect(store.autoExpandIds.has(1)).toBe(true);
+      // Ancestors only — the new chat itself is not added.
+      expect(store.autoExpandIds.has(2)).toBe(false);
+    });
+
+    it('should add the full chain for a nested live spawn', async () => {
+      const root: Chat = { ...mockChat, id: 1, tags: ['root:1'] };
+      const middle: Chat = { ...mockChat, id: 2, tags: ['parent:1', 'root:1'] };
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [root, middle] });
+      const getHandler = captureCreatedHandler();
+      await store.init();
+
+      const grandchild: Chat = { ...mockChat, id: 3, tags: ['parent:2', 'root:1'] };
+      getHandler()({ chat: grandchild, chatVersion: 1 });
+
+      expect(store.autoExpandIds.has(1)).toBe(true);
+      expect(store.autoExpandIds.has(2)).toBe(true);
+      expect(store.autoExpandIds.has(3)).toBe(false);
+    });
+
+    it('should be reset by clear', async () => {
+      const root: Chat = { ...mockChat, id: 1, tags: ['root:1'] };
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [root] });
+      const getHandler = captureCreatedHandler();
+      await store.init();
+
+      getHandler()({ chat: { ...mockChat, id: 2, tags: ['parent:1'] }, chatVersion: 1 });
+      expect(store.autoExpandIds.size).toBe(1);
+
+      store.clear();
+
+      expect(store.autoExpandIds.size).toBe(0);
+    });
+  });
+
   describe('allTags getter', () => {
     it('should return empty array when no chats', () => {
       expect(store.allTags).toEqual([]);
@@ -208,6 +297,20 @@ describe('ChatsListStore', () => {
       await store.loadChats();
 
       expect(store.allTags).toEqual(['tag1', 'tag2', 'tag3']);
+    });
+
+    it('should exclude structural sub-chat tags but keep paused and user tags', async () => {
+      const root: Chat = { ...mockChat, id: 1, tags: ['root:1', 'worktree:wt1'] };
+      const subChat: Chat = {
+        ...mockChat,
+        id: 2,
+        tags: ['parent:1', 'root:1', 'sub_chat:call:call_abc', 'paused']
+      };
+
+      vi.mocked(mockChatApi.listChats).mockResolvedValueOnce({ chats: [root, subChat] });
+      await store.loadChats();
+
+      expect(store.allTags).toEqual(['paused', 'worktree:wt1']);
     });
   });
 

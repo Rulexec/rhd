@@ -1,0 +1,16 @@
+{
+  "name": "rhd_commands_parser",
+  "type": "module",
+  "description": "Shared slash-command grammar for the RHD commands plugin and the frontend autocomplete",
+  "version": "0.1.0",
+  "files": [
+    "rhd_commands_parser_bg.wasm",
+    "rhd_commands_parser.js",
+    "rhd_commands_parser.d.ts"
+  ],
+  "main": "rhd_commands_parser.js",
+  "types": "rhd_commands_parser.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

@@ -1,9 +1,10 @@
 //! Core plugin lifecycle for the slash-commands plugin.
 //!
-//! Connect → register → custom-event subscription → pending-acks recovery →
-//! keepalive loop (same shape as `rhd_plugin_system_prompt`; the live
-//! subscription is registered BEFORE the pending-acks drain so no broadcast
-//! can fall between the two). Every custom event received is acknowledged,
+//! Connect → register → push `commands:1` state → custom-event subscription →
+//! pending-acks recovery → keepalive loop (same shape as
+//! `rhd_plugin_system_prompt`; the live subscription is registered BEFORE the
+//! pending-acks drain so no broadcast can fall between the two). Every custom
+//! event received is acknowledged,
 //! handled or not: the emitter (`ai_completions`) waits 30 s for acks and
 //! parks the chat on timeout, so skipping an ack is the one thing this
 //! plugin must never do.
@@ -18,15 +19,17 @@ use rhd_chat_client::ChatClient;
 
 use crate::config::CommandRegistry;
 use crate::executor;
+use crate::state;
 
 /// Run the commands plugin.
 ///
 /// Lifecycle:
 /// 1. Connect to chat server (with retry)
 /// 2. Register as plugin
-/// 3. Subscribe to custom events (`executor::process_queue` on preDrainQueue)
-/// 4. Process pending acks (recover `preDrainQueue` events missed while down)
-/// 5. Keep running (event-driven; no polling)
+/// 3. Push the static `commands:1` state (fatal on failure, like MCP's status report)
+/// 4. Subscribe to custom events (`executor::process_queue` on preDrainQueue)
+/// 5. Process pending acks (recover `preDrainQueue` events missed while down)
+/// 6. Keep running (event-driven; no polling)
 pub async fn run_plugin(
     server_url: &str,
     plugin_id: &str,
@@ -50,6 +53,14 @@ pub async fn run_plugin(
         .map_err(|e| PluginError::Registration(e.to_string()))?;
 
     tracing::info!("Registered as plugin: {}", plugin_id);
+
+    // Publish the static `commands:1` state: the registry never changes at
+    // runtime, so one push right after registration is the whole report
+    // (the server keeps the state readable while the plugin is down).
+    state::push_state(&client, &registry)
+        .await
+        .map_err(|e| PluginError::StatePush(e.to_string()))?;
+    tracing::info!("Commands state pushed ({} commands)", registry.len());
 
     // Live handling. NOTE: rhd_chat_client spawns each subscription callback
     // on its own task (see the deadlock rule in memory/development.md), so
@@ -208,6 +219,9 @@ pub enum PluginError {
 
     #[error("failed to get pending acks: {0}")]
     PendingAcks(String),
+
+    #[error("failed to push commands state: {0}")]
+    StatePush(String),
 }
 
 #[cfg(test)]
