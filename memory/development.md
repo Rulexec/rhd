@@ -81,6 +81,13 @@ let callback = sub.callback.clone();
 tokio::spawn(async move { (callback)(data).await; });
 ```
 
+### Pattern: Never Hold a Lock Guard Across an Await
+
+**Context:** Writing or reviewing async code that takes `tokio::sync` locks — `ChatMonitor` internals, plugin state maps, any `RwLock`/`Mutex` guarding callbacks or shared state.
+**Rule:** Scope every lock guard so it drops before the next `.await`, and never re-acquire the same lock (even for reading) inside a scope that still holds it. Wrap callback fan-out in a dedicated helper (e.g. `notify_state_change`) so the correct scoping is structural — reviewers then only need to check the helper.
+**Why:** Tokio's RwLock is write-preferring: a `read()` issued while a writer is pending queues *behind* that writer. If a task holds one read guard across awaits and then takes a second `read()` — while the writer waits on the first guard — you get a circular wait and both tasks freeze permanently: no panic, no error, no log; the task just stops. This exact shape deadlocked `ChatMonitor`'s `chatCreated` handler (guard spanned `subscribe_chat`/`get_chat` awaits plus a second notify `read()`) against any plugin's `on_chat_state_change` registration: a chat created while a plugin was between `create_chat_monitor()` and callback registration hung that plugin forever. It surfaced as the flaky `run_plugin_reports_mcp_status_state` test (~40% of runs, timing-dependent because the test creates its chat right after the plugin's initial status push). Fixed in commit "fix chat monitor read-guard deadlock on chat created".
+**Example:** `notify_state_change` in `packages/rhd_chat_client/src/chat_monitor.rs` — acquires and drops the read guard inside the function; all notify sites route through it.
+
 ### Pattern: Every Plugin Must Acknowledge Live Custom Events
 
 **Context:** Writing or reviewing any plugin in `plugins/` that registers with the chat server.
