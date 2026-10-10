@@ -1,9 +1,16 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeAll } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import MessageInputHarness from './MessageInputHarness.svelte';
 import { COMMANDS_SCHEMA, type PluginState } from '../api/schemas.js';
+import { ensureParserLoaded } from '../commands/token.js';
 import type { AppStore } from '../../stores/AppStore.js';
+
+// MessageInput's deriveds call the wasm-backed token parser on render;
+// load the committed artifact once before the suite (jsdom cannot fetch it).
+beforeAll(async () => {
+  await ensureParserLoaded();
+});
 
 /**
  * Fabricated commands:1 state content, deliberately unsorted to prove the

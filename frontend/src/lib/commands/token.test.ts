@@ -1,5 +1,11 @@
-import { describe, it, expect } from 'vitest';
-import { findActiveCommandToken } from './token.js';
+import { describe, it, expect, beforeAll } from 'vitest';
+import { findActiveCommandToken, ensureParserLoaded } from './token.js';
+
+// The adapter is backed by the committed wasm artifact; load it once
+// before the semantics table runs (jsdom cannot fetch the .wasm).
+beforeAll(async () => {
+  await ensureParserLoaded();
+});
 
 /**
  * Unit tests for active slash-token detection, mirroring the parser.rs test
