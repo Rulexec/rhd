@@ -21,7 +21,7 @@ async fn test_streaming_delivers_chunks_incrementally() {
     let listener = SimpleListener::new();
     listener.push_response(MockAiResponse::Stream(stream_builder.build()));
     let provider = MockAiProvider::start(listener).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     let request = ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -109,7 +109,7 @@ async fn test_streaming_handles_done_marker() {
     let listener = SimpleListener::new();
     listener.push_response(MockAiResponse::Stream(stream_builder.build()));
     let provider = MockAiProvider::start(listener).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     let request = ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -151,7 +151,7 @@ async fn test_streaming_with_reasoning_content() {
     let listener = SimpleListener::new();
     listener.push_response(MockAiResponse::Stream(stream_builder.build()));
     let provider = MockAiProvider::start(listener).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     let request = ChatCompletionRequest {
         model: "test-model".to_string(),

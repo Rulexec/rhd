@@ -8,17 +8,33 @@ use crate::types::*;
 
 pub struct AiClient {
     base_url: String,
-    api_key: String,
+    api_key: Option<String>,
     http: Client,
 }
 
 impl AiClient {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+    /// Create an AI client.
+    ///
+    /// Pass `None` as `api_key` for providers that don't require
+    /// authentication — no `Authorization` header is sent in that case.
+    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            api_key: api_key.into(),
+            api_key,
             http: Client::new(),
         }
+    }
+
+    /// Build a POST request for the chat completions endpoint,
+    /// with the `Authorization` header only when an API key is set.
+    fn post_chat_completions(&self, request: ChatCompletionRequest) -> reqwest::RequestBuilder {
+        let url = format!("{}/chat/completions", self.base_url);
+        let builder = self.http.post(&url);
+        let builder = match &self.api_key {
+            Some(api_key) => builder.header("Authorization", format!("Bearer {}", api_key)),
+            None => builder,
+        };
+        builder.header("Content-Type", "application/json").json(&request)
     }
 
     /// Non-streaming chat completion
@@ -27,16 +43,8 @@ impl AiClient {
         mut request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, AiClientError> {
         request.stream = false;
-        let url = format!("{}/chat/completions", self.base_url);
 
-        let response = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
+        let response = self.post_chat_completions(request).send().await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -65,16 +73,8 @@ impl AiClient {
         mut request: ChatCompletionRequest,
     ) -> Result<impl Stream<Item = Result<StreamChunk, AiClientError>>, AiClientError> {
         request.stream = true;
-        let url = format!("{}/chat/completions", self.base_url);
 
-        let response = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
+        let response = self.post_chat_completions(request).send().await?;
 
         let status = response.status();
         if !status.is_success() {

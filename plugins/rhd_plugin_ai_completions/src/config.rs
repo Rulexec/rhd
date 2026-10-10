@@ -165,6 +165,25 @@ ai_completions:
     }
 
     #[test]
+    fn test_load_config_model_without_api_key() {
+        let mut config_file = NamedTempFile::new().unwrap();
+        writeln!(config_file, r#"
+credentialsConfig: /tmp/creds.yaml
+ai_completions:
+  models:
+    default:
+      alias: local
+    local:
+      baseUrl: "http://127.0.0.1:8081/v1"
+      model: "local-model"
+"#).unwrap();
+
+        let config = load_config(config_file.path().to_str().unwrap()).unwrap();
+        let model = &config.ai_completions.models["local"];
+        assert!(model.api_key.is_none());
+    }
+
+    #[test]
     fn test_load_credentials() {
         let mut creds_file = NamedTempFile::new().unwrap();
         writeln!(creds_file, r#"

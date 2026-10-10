@@ -115,8 +115,15 @@ pub async fn run_plugin(
     let model_name = default_model.alias.as_ref().unwrap_or(&default_name);
     let model_config = &config.ai_completions.models[model_name];
 
-    let api_key = config::resolve_api_key(&config, &model_config.api_key.as_ref().unwrap().cred)
-        .map_err(|e| PluginError::Config(e.to_string()))?;
+    // API key is optional: providers without authentication simply omit `apiKey`
+    // in the config, and no `Authorization` header is sent for them.
+    let api_key = match &model_config.api_key {
+        Some(api_key_config) => Some(
+            config::resolve_api_key(&config, &api_key_config.cred)
+                .map_err(|e| PluginError::Config(e.to_string()))?,
+        ),
+        None => None,
+    };
 
     let ai_client = Arc::new(AiClient::new(
         model_config

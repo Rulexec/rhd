@@ -183,7 +183,7 @@ alibabaApiKey: your-api-key-here
   - `<model_name>`: Model configuration
     - `alias`: Optional alias to another model
     - `baseUrl`: Optional base URL for API (overrides default)
-    - `apiKey.cred`: Credential name to look up in credentials file
+    - `apiKey.cred`: Optional credential name to look up in credentials file. When omitted, no `Authorization` header is sent — use this for providers that don't require authentication (e.g. a local OpenAI-compatible server)
     - `model`: Model identifier to use
     - `sendReasoningContent`: Optional. Replay assistant `reasoning_content` to the provider. Default `true`. Set `false` for providers that reject or mishandle it (e.g. DeepSeek-R1).
 

@@ -18,7 +18,7 @@ async fn test_non_streaming_text_completion() {
     listener.push_text("Hello, world!");
 
     let provider = MockAiProvider::start(listener.clone()).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     let request = ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -48,7 +48,7 @@ async fn test_tool_call_response() {
     listener.push_tool_call("get_weather", r#"{"city":"London"}"#);
 
     let provider = MockAiProvider::start(listener.clone()).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     let request = ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -96,7 +96,7 @@ async fn test_tool_call_with_result() {
     listener.push_text("The weather in London is sunny.");
 
     let provider = MockAiProvider::start(listener.clone()).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     // First request - should get tool call
     let request1 = ChatCompletionRequest {
@@ -161,7 +161,7 @@ async fn test_multiple_sequential_requests() {
     listener.push_text("Third response");
 
     let provider = MockAiProvider::start(listener.clone()).await.unwrap();
-    let client = AiClient::new(provider.base_url(), "test-key");
+    let client = AiClient::new(provider.base_url(), Some("test-key".to_string()));
 
     for i in 1..=3 {
         let request = ChatCompletionRequest {
