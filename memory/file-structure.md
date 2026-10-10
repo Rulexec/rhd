@@ -59,8 +59,16 @@ packages/rhd_chat_server/src/
 packages/rhd_chat_client/src/
 └── client.rs           # ChatClient incl. typed plugin state methods + on_plugin_state_event
 
+packages/rhd_commands_parser/src/
+├── parser.rs           # Pure leading slash-command parser (shared with frontend via wasm)
+├── partial.rs          # active_token: caret-aware autocomplete analysis on top of parse
+└── wasm.rs             # wasm-bindgen exports (feature-gated `wasm`; built by mise run build-commands-wasm)
+
 plugins/rhd_plugin_mcp/src/
 └── status.rs           # McpStatusTracker: per-server run status, mcpStatus:1 state pushes
+
+plugins/rhd_plugin_commands/src/
+└── state.rs            # commands:1 state payload + one-time push after registration
 
 plugins/rhd_plugin_choice/src/
 └── plugin.rs           # Registers rhd_choice tool per chat (no tool-call handling)
@@ -71,6 +79,16 @@ templates/mcp_internal/rhd_choice/
 frontend/src/lib/components/
 ├── ChoicePrompt.svelte  # Choice question card: option buttons + manual answer input
 ├── McpStatusList.svelte # MCPs tab rendering mcpStatus:1 states per server
-└── PluginList.svelte    # Plugins tab with collapsed "State (n)" sections
+├── PluginList.svelte    # Plugins tab with collapsed "State (n)" sections
+├── CommandAutocomplete.svelte # Slash-command suggest popup above message input
+└── MessageInput.svelte  # Chat input; owns autocomplete trigger/keyboard/insertion
+
+frontend/src/lib/commands/
+├── states.ts            # Parse + merge commands:1 states into deduped CommandEntry[]
+├── filter.ts            # Case-insensitive fuzzy filter (exact > prefix > subsequence)
+└── token.ts             # Adapter over wasm commands parser (findActiveCommandToken)
+
+frontend/src/lib/wasm/commands-parser/
+└── rhd_commands_parser_bg.wasm (+ JS glue) # Committed artifact; regenerate via mise run build-commands-wasm
 
 ```

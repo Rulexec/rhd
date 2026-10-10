@@ -103,6 +103,12 @@ frontend/src/
 │   │   ├── websocket.ts # WebSocket client
 │   │   └── schemas.ts   # Zod schemas and types
 │   ├── chatTree.ts      # Pure chat-hierarchy helpers (sub-chat parent:/root: tags, tree build/flatten)
+│   ├── commands/        # Slash-command autocomplete pure logic
+│   │   ├── states.ts    # Parse + merge commands:1 plugin states (dedupe by name, sorted)
+│   │   ├── filter.ts    # Case-insensitive fuzzy filter (exact > prefix > subsequence)
+│   │   └── token.ts     # findActiveCommandToken — adapter over the WASM commands parser
+│   ├── wasm/commands-parser/ # Committed wasm-pack artifact of packages/rhd_commands_parser
+│   │                     # (regenerate with `mise run build-commands-wasm` after any parser change)
 │   └── components/      # Svelte components
 └── App.svelte           # Root component
 ```
@@ -119,6 +125,26 @@ frontend/src/
 - `frontend/src/lib/api/chatApiImpl.ts` — the concrete API implementation (renamed from `chatApi.ts` during the MobX migration).
 - `frontend/src/lib/api/websocket.ts` — WebSocket client; wires lifecycle updates into the `ConnectionStore`.
 - `frontend/src/lib/api/schemas.ts` — Zod schemas and derived types.
+
+## Commands Autocomplete
+
+The message input (`lib/components/MessageInput.svelte`) shows a slash-command
+suggest popup (`CommandAutocomplete.svelte`) when the caret is on a live
+`/token` (message start, after leading whitespace, or after a chain of known
+commands — never in dead positions like `hello /ex`). Commands and
+descriptions come from `commands:1` plugin states merged via
+`lib/commands/states.ts`; filtering (`lib/commands/filter.ts`) is
+case-insensitive fuzzy with exact > prefix > subsequence ranking.
+
+**WASM parser:** `lib/commands/token.ts` is an adapter over the commands
+plugin's real parser compiled to WASM (`lib/wasm/commands-parser/`, built from
+`packages/rhd_commands_parser` — the same crate the plugin uses). The
+artifact is committed; after changing the Rust parser run
+`mise run build-commands-wasm` and commit the result. Loading: `main.ts`
+awaits `ensureParserLoaded()` before mount; vitest suites load it in
+`beforeAll` (bytes read from disk — jsdom cannot fetch the `.wasm`). The
+adapter speaks **code-point indices** (JS strings are UTF-16 — convert at the
+call site; MessageInput does).
 
 ## Testing
 
