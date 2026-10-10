@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use rhd_chat_api::methods::{
     StreamFinishParams, StreamFinishResult, StreamPushParams, StreamPushResult,
-    StreamSubscribeParams, StreamSubscribeResult,
+    StreamSubscribeParams, StreamSubscribeResult, StreamUnsubscribeParams,
+    StreamUnsubscribeResult,
 };
 use rhd_chat_api::protocol::{Event, Response};
 use rhd_chat_api::ErrorResponse;
@@ -51,6 +52,12 @@ pub async fn stream_push(
 }
 
 /// Handle `streamSubscribe` request.
+///
+/// Replaces any previous stream subscription held by this connection for the
+/// chat (the StreamManager drops the old subscriber, closing the old
+/// forwarding channel), then spawns a task forwarding future chunks to the
+/// connection. The task exits when the stream finishes, the connection
+/// unsubscribes, or the connection is gone.
 pub async fn stream_subscribe(
     params: Value,
     request_id: &str,
@@ -68,19 +75,25 @@ pub async fn stream_subscribe(
         }
     };
 
-    let (snapshot, mut receiver) = stream_manager.subscribe_and_get(params.chat_id).await;
+    let (snapshot, mut receiver) =
+        stream_manager
+            .subscribe_and_get(params.chat_id, connection_id)
+            .await;
 
     // Spawn task to forward stream chunks to the connection
     let sub_manager = subscription_manager.clone();
     let conn_id = connection_id.to_string();
     let chat_id = params.chat_id;
     tokio::spawn(async move {
-        while let Some(chunk) = receiver.recv().await {
-            let event = match chunk {
+        while let Some(message) = receiver.recv().await {
+            let seq = message.seq;
+            let is_finished = matches!(message.chunk, StreamChunk::Finished);
+            let event = match message.chunk {
                 StreamChunk::ReasoningDelta { content } => Event::new(
                     "streamChunk",
                     serde_json::json!({
                         "chatId": chat_id,
+                        "seq": seq,
                         "type": "reasoningDelta",
                         "content": content,
                     }),
@@ -89,6 +102,7 @@ pub async fn stream_subscribe(
                     "streamChunk",
                     serde_json::json!({
                         "chatId": chat_id,
+                        "seq": seq,
                         "type": "contentDelta",
                         "content": content,
                     }),
@@ -97,22 +111,23 @@ pub async fn stream_subscribe(
                     "streamChunk",
                     serde_json::json!({
                         "chatId": chat_id,
+                        "seq": seq,
                         "type": "toolCallDelta",
                         "toolCalls": tool_calls,
                     }),
                 ),
-                StreamChunk::Finished => {
-                    let manager = sub_manager.read().await;
-                    let event = Event::new(
-                        "streamFinished",
-                        serde_json::json!({ "chatId": chat_id }),
-                    );
-                    manager.send_to_connection(&conn_id, event);
-                    break;
-                }
+                StreamChunk::Finished => Event::new(
+                    "streamFinished",
+                    serde_json::json!({ "chatId": chat_id, "seq": seq }),
+                ),
             };
             let manager = sub_manager.read().await;
-            manager.send_to_connection(&conn_id, event);
+            let delivered = manager.send_to_connection(&conn_id, event);
+            if is_finished || !delivered {
+                // Finished terminates the stream; a failed send means the
+                // connection is gone. Either way, stop forwarding.
+                break;
+            }
         }
     });
 
@@ -121,7 +136,36 @@ pub async fn stream_subscribe(
         content: snapshot.content,
         tool_calls: snapshot.tool_calls,
         is_finished: snapshot.is_finished,
+        seq: snapshot.seq,
     };
+    Ok(serde_json::to_value(Response::success(request_id, serde_json::to_value(result)?))?)
+}
+
+/// Handle `streamUnsubscribe` request.
+///
+/// Removes the connection's subscription from the chat's stream; its
+/// forwarding task exits because the channel closes. Idempotent.
+pub async fn stream_unsubscribe(
+    params: Value,
+    request_id: &str,
+    connection_id: &str,
+    stream_manager: &SharedStreamManager,
+) -> Result<Value, ServerError> {
+    let params: StreamUnsubscribeParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(serde_json::to_value(ErrorResponse::invalid_request(
+                request_id,
+                format!("Invalid params: {}", e),
+            ))?);
+        }
+    };
+
+    stream_manager
+        .unsubscribe(params.chat_id, connection_id)
+        .await;
+
+    let result = StreamUnsubscribeResult { success: true };
     Ok(serde_json::to_value(Response::success(request_id, serde_json::to_value(result)?))?)
 }
 

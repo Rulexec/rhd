@@ -1,8 +1,8 @@
 import { makeAutoObservable, flowResult, reaction } from 'mobx';
 import { yieldPromise } from '../util/async.js';
 import type { ChatApi } from '../lib/api/ChatApi.js';
-import type { Chat, Message, StreamChunkData, StreamToolCallDelta, ToolInfo } from '../lib/api/schemas.js';
-import { streamSubscribe, onStreamEvents, onToolsEvents } from '../lib/api/chatApiImpl.js';
+import type { Chat, Message, StreamChunkData, StreamFinishedData, StreamToolCallDelta, ToolInfo } from '../lib/api/schemas.js';
+import { streamSubscribe, streamUnsubscribe, onStreamEvents, onToolsEvents } from '../lib/api/chatApiImpl.js';
 
 /**
  * Message with queue flag for display.
@@ -33,6 +33,14 @@ export class ChatStore {
   #cleanupQueueEvents: (() => void) | null = null;
   #cleanupStreamEvents: (() => void) | null = null;
   #cleanupToolsEvents: (() => void) | null = null;
+
+  // Streaming lifecycle bookkeeping (non-reactive):
+  // - generation invalidates in-flight #startStreaming attempts (race guard)
+  // - #streamChatId remembers which chat to streamUnsubscribe on stop
+  // - #lastStreamSeq dedupes chunks by sequence number
+  #streamGeneration: number = 0;
+  #streamChatId: number | null = null;
+  #lastStreamSeq: number = 0;
 
   currentChatId: number | null = null;
   currentChat: Chat | null = null;
@@ -105,16 +113,18 @@ export class ChatStore {
 
   /**
    * Initialize streaming subscription system.
-   * Sets up a MobX reaction to watch for streaming messages and automatically
-   * subscribe/unsubscribe from streaming events.
+   * Sets up a MobX reaction keyed by the streaming chat id and automatically
+   * subscribe/unsubscribe from streaming events. Keying by chat id (not the
+   * message object) means harmless message replacements (messageUpdated,
+   * reloads) do not re-trigger subscriptions mid-stream.
    * @returns Disposer function to clean up the reaction and stop streaming
    */
   init(): () => void {
     const disposer = reaction(
-      () => this.streamingMessage,
-      (message) => {
-        if (message) {
-          this.#startStreaming(message.chatId);
+      () => this.streamingMessage?.chatId ?? null,
+      (chatId) => {
+        if (chatId !== null) {
+          this.#startStreaming(chatId);
         } else {
           this.#stopStreaming();
         }
@@ -130,10 +140,16 @@ export class ChatStore {
 
   /**
    * Start streaming subscription for a chat.
+   *
+   * Guarded by a generation counter: if a newer start/stop happens while the
+   * subscribe request is in flight, this attempt is discarded instead of
+   * registering a second (leaked) listener set.
    */
   async #startStreaming(chatId: number): Promise<void> {
-    // Stop any existing streaming first
+    // Stop any existing streaming first (also invalidates in-flight attempts)
     this.#stopStreaming();
+
+    const generation = ++this.#streamGeneration;
 
     // Reset streaming state
     this.streamingContent = '';
@@ -144,18 +160,26 @@ export class ChatStore {
     try {
       // Subscribe to stream and get initial content
       const result = await streamSubscribe(chatId);
+
+      // A newer start/stop happened while awaiting — discard this stale attempt
+      if (generation !== this.#streamGeneration) {
+        return;
+      }
+
       this.streamingContent = result.content;
       this.streamingReasoningContent = result.reasoningContent;
       this.streamingToolCalls = result.toolCalls;
       this.streamingIsFinished = result.isFinished;
+      this.#lastStreamSeq = result.seq;
+      this.#streamChatId = chatId;
 
       // Register event listeners for stream updates
       this.#cleanupStreamEvents = onStreamEvents(chatId, {
         onStreamChunk: (data) => {
           this.#handleStreamChunk(data);
         },
-        onStreamFinished: () => {
-          this.#handleStreamFinished();
+        onStreamFinished: (data) => {
+          this.#handleStreamFinished(data);
         }
       });
     } catch (error) {
@@ -166,11 +190,28 @@ export class ChatStore {
 
   /**
    * Stop streaming subscription and cleanup.
+   *
+   * Removes the local event listeners, detaches the server-side stream
+   * subscription (best effort), and invalidates any in-flight
+   * #startStreaming attempt.
    */
   #stopStreaming(): void {
+    // Invalidate any in-flight #startStreaming
+    this.#streamGeneration++;
+
     if (this.#cleanupStreamEvents) {
       this.#cleanupStreamEvents();
       this.#cleanupStreamEvents = null;
+    }
+
+    // Detach the server-side stream subscription (best effort)
+    const chatId = this.#streamChatId;
+    this.#streamChatId = null;
+    this.#lastStreamSeq = 0;
+    if (chatId !== null) {
+      streamUnsubscribe(chatId).catch((error) => {
+        console.warn('Failed to unsubscribe from stream:', error);
+      });
     }
 
     // Reset streaming state
@@ -182,8 +223,17 @@ export class ChatStore {
 
   /**
    * Handle incoming stream chunk data.
+   *
+   * Duplicates and stale events are dropped by sequence number: each chunk
+   * carries a strictly increasing per-stream `seq`; anything not newer than
+   * the last applied chunk is ignored.
    */
   #handleStreamChunk(data: StreamChunkData): void {
+    if (data.seq <= this.#lastStreamSeq) {
+      return;
+    }
+    this.#lastStreamSeq = data.seq;
+
     switch (data.type) {
       case 'contentDelta':
         if (data.content) {
@@ -213,8 +263,14 @@ export class ChatStore {
 
   /**
    * Handle stream finished event.
+   *
+   * Finished events from an older stream (seq below the last applied chunk)
+   * are dropped; finishing is otherwise idempotent.
    */
-  #handleStreamFinished(): void {
+  #handleStreamFinished(data: StreamFinishedData): void {
+    if (data.seq < this.#lastStreamSeq) {
+      return;
+    }
     this.streamingIsFinished = true;
   }
 

@@ -146,13 +146,16 @@ AI responses are streamed through the chat server via a plugin-driven streaming 
 4. **Stream Finish**: When the AI response is complete, the plugin calls `streamFinish` and updates the message with `isStreaming: false, isFinished: true` and the final content.
 
 **Stream Events**:
-- `streamChunk`: Broadcast to chat subscribers when new content is pushed. Contains `type` (reasoningDelta/contentDelta/toolCallDelta) and the delta content.
-- `streamFinished`: Broadcast when a stream completes.
+- `streamChunk`: Delivered to stream subscribers when new content is pushed. Contains `type` (reasoningDelta/contentDelta/toolCallDelta), the delta content, and a strictly increasing per-stream `seq`.
+- `streamFinished`: Delivered when a stream completes; carries the final `seq`.
 
 **Stream Methods**:
 - `streamPush`: Called by plugins to push deltas to a stream.
-- `streamSubscribe`: Called by frontend to get current state and subscribe to future chunks.
+- `streamSubscribe`: Called by frontend to get current state and subscribe to future chunks. A repeated call from the same connection replaces its previous subscription (no duplicate delivery).
+- `streamUnsubscribe`: Called by frontend when it stops watching a stream (chat switch, tab change); stops chunk delivery to that connection.
 - `streamFinish`: Called by plugins to finalize a stream.
+
+**Duplication guarantees**: switching chats/tabs or re-entering a chat mid-stream never duplicates streaming text — the server keeps at most one stream subscription per connection per chat, and the frontend drops chunks whose `seq` is not newer than the last applied one.
 
 **Message Flags**:
 - `isStreaming: true` — Message is currently being streamed.

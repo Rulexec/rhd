@@ -273,6 +273,7 @@ export const StreamToolCallDeltaSchema = z.object({
  */
 export const StreamChunkDataSchema = z.object({
   chatId: z.number(),
+  seq: z.number(),
   type: z.enum(['reasoningDelta', 'contentDelta', 'toolCallDelta']),
   content: z.string().optional(),
   toolCalls: z.array(StreamToolCallDeltaSchema).optional()
@@ -282,7 +283,8 @@ export const StreamChunkDataSchema = z.object({
  * Stream finished event data schema.
  */
 export const StreamFinishedDataSchema = z.object({
-  chatId: z.number()
+  chatId: z.number(),
+  seq: z.number()
 });
 
 /**
@@ -292,7 +294,8 @@ export const StreamSubscribeResultSchema = z.object({
   reasoningContent: z.string(),
   content: z.string(),
   toolCalls: z.array(StreamToolCallDeltaSchema).default([]),
-  isFinished: z.boolean()
+  isFinished: z.boolean(),
+  seq: z.number()
 });
 
 // ============================================================================

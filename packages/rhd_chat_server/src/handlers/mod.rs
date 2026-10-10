@@ -132,6 +132,7 @@ pub async fn handle_request(
             stream::stream_push(request.params, &request_id, &stream_manager, &subscription_manager, chat_id).await
         }
         "streamSubscribe" => stream::stream_subscribe(request.params, &request_id, connection_id, &stream_manager, &subscription_manager).await,
+        "streamUnsubscribe" => stream::stream_unsubscribe(request.params, &request_id, connection_id, &stream_manager).await,
         "streamFinish" => {
             let chat_id = request.params.get("chatId")
                 .and_then(|v| v.as_i64())

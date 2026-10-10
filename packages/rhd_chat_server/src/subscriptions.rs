@@ -185,13 +185,18 @@ impl SubscriptionManager {
     }
 
     /// Send an event to a specific connection.
-    pub fn send_to_connection(&self, connection_id: &str, event: Event) {
+    ///
+    /// Returns `true` when the event was queued for the connection, `false`
+    /// when the connection is unknown or its channel is closed (callers can
+    /// stop forwarding for it).
+    pub fn send_to_connection(&self, connection_id: &str, event: Event) -> bool {
         let event_json = match serde_json::to_string(&event) {
             Ok(j) => j,
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if let Some(sender) = self.connections.get(connection_id) {
-            let _ = sender.send(event_json);
+        match self.connections.get(connection_id) {
+            Some(sender) => sender.send(event_json).is_ok(),
+            None => false,
         }
     }
 }

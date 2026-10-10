@@ -30,7 +30,7 @@ use rhd_chat_api::{
     RemovePluginStateResult, RemoveToolsParams,
     RemoveToolsResult, SendCustomEventParams, SendCustomEventResult, StreamFinishParams,
     StreamFinishResult, StreamPushParams, StreamPushResult, StreamSubscribeParams,
-    StreamSubscribeResult, SubscribeChatParams, SubscribeChatResult, SubscribeChatsListParams,
+    StreamSubscribeResult, StreamUnsubscribeParams, StreamUnsubscribeResult, SubscribeChatParams, SubscribeChatResult, SubscribeChatsListParams,
     SubscribeChatsListResult, SubscribePluginStatesParams, SubscribePluginStatesResult,
     SubscribePluginsListParams, SubscribePluginsListResult,
     UnsubscribeChatParams, UnsubscribeChatResult, UnsubscribeChatsListParams,
@@ -885,6 +885,15 @@ impl ChatClient {
     /// Subscribe to a stream and get current accumulated content.
     pub async fn stream_subscribe(&self, params: StreamSubscribeParams) -> Result<StreamSubscribeResult, ClientError> {
         self.send_request("streamSubscribe", params).await
+    }
+
+    /// Unsubscribe this connection from a chat stream.
+    ///
+    /// Stops delivery of future `streamChunk` / `streamFinished` events for
+    /// the chat to this connection. Replaces the need to drop the whole
+    /// connection when leaving a chat mid-stream.
+    pub async fn stream_unsubscribe(&self, params: StreamUnsubscribeParams) -> Result<StreamUnsubscribeResult, ClientError> {
+        self.send_request("streamUnsubscribe", params).await
     }
 
     /// Finish a stream.

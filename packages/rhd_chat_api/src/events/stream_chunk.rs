@@ -13,6 +13,7 @@ use crate::methods::stream_push::StreamToolCallDelta;
 /// ```json
 /// {
 ///   "chatId": 123,
+///   "seq": 8,
 ///   "type": "contentDelta",
 ///   "content": "Hello"
 /// }
@@ -22,6 +23,11 @@ use crate::methods::stream_push::StreamToolCallDelta;
 pub struct StreamChunkData {
     /// ID of the chat the stream belongs to.
     pub chat_id: i64,
+    /// Monotonic sequence number of this chunk within the stream.
+    ///
+    /// Consumers drop chunks with `seq` less than or equal to the last seen
+    /// value to make duplicate delivery harmless.
+    pub seq: u64,
     /// Type of chunk: "reasoningDelta", "contentDelta", or "toolCallDelta".
     #[serde(rename = "type")]
     pub chunk_type: String,
@@ -41,6 +47,7 @@ mod tests {
     fn test_stream_chunk_content_delta() {
         let data = StreamChunkData {
             chat_id: 123,
+            seq: 8,
             chunk_type: "contentDelta".to_string(),
             content: Some("Hello".to_string()),
             tool_calls: None,
@@ -48,6 +55,7 @@ mod tests {
 
         let json = serde_json::to_string(&data).unwrap();
         assert!(json.contains("\"chatId\":123"));
+        assert!(json.contains("\"seq\":8"));
         assert!(json.contains("\"type\":\"contentDelta\""));
         assert!(json.contains("\"content\":\"Hello\""));
         assert!(!json.contains("toolCalls"));
@@ -57,6 +65,7 @@ mod tests {
     fn test_stream_chunk_tool_call_delta() {
         let data = StreamChunkData {
             chat_id: 123,
+            seq: 9,
             chunk_type: "toolCallDelta".to_string(),
             content: None,
             tool_calls: Some(vec![StreamToolCallDelta {

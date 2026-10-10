@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// # Example JSON
 /// ```json
 /// {
-///   "chatId": 123
+///   "chatId": 123,
+///   "seq": 42
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,6 +18,11 @@ use serde::{Deserialize, Serialize};
 pub struct StreamFinishedData {
     /// ID of the chat whose stream finished.
     pub chat_id: i64,
+    /// Sequence number of the last chunk of the finished stream.
+    ///
+    /// Consumers can drop `streamFinished` events whose `seq` does not exceed
+    /// their last seen chunk `seq` (duplicate delivery hardening).
+    pub seq: u64,
 }
 
 #[cfg(test)]
@@ -25,9 +31,10 @@ mod tests {
 
     #[test]
     fn test_stream_finished_data_serialization() {
-        let data = StreamFinishedData { chat_id: 123 };
+        let data = StreamFinishedData { chat_id: 123, seq: 42 };
         let json = serde_json::to_string(&data).unwrap();
         assert!(json.contains("\"chatId\":123"));
+        assert!(json.contains("\"seq\":42"));
 
         let deserialized: StreamFinishedData = serde_json::from_str(&json).unwrap();
         assert_eq!(data, deserialized);

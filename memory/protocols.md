@@ -20,7 +20,7 @@ Source of truth: `packages/rhd_chat_api/src/methods/`.
 - **Messages**: `addMessage`, `getMessages`, `updateMessage`, `deleteMessage`
 - **Queue**: `addQueueMessage` (optional `beforeMessageId` inserts the new message directly before the referenced one; the queue is ordered by an internal `position`, `position ASC, id ASC`), `getQueueMessages`, `updateQueueMessage`, `deleteQueueMessage`
 - **Subscriptions**: `subscribeChat`/`unsubscribeChat`, `subscribeChatsList`/`unsubscribeChatsList`, `subscribePluginsList`/`unsubscribePluginsList`
-- **Streams** (plugin-driven AI streaming): `streamPush` (accumulate deltas), `streamSubscribe` (get current state + subscribe to `streamChunk`), `streamFinish`
+- **Streams** (plugin-driven AI streaming): `streamPush` (accumulate deltas), `streamSubscribe` (get current state + subscribe to `streamChunk`; repeats from the same connection replace the previous subscription), `streamUnsubscribe` (stop chunk delivery for this connection), `streamFinish`
 - **Plugins**: `registerPlugin`, `getPlugins`, `removePlugin`
 - **Tools**: `addTools`, `removeTools`, `getTools`, `updateToolCallTags`
 - **Plugin states**: `updatePluginState`, `removePluginState`, `getPluginStates`, `subscribePluginStates`, `unsubscribePluginStates` — semantics in [architecture.md](architecture.md) (register-before-snapshot, version gating)
@@ -33,7 +33,7 @@ Source of truth: `packages/rhd_chat_api/src/events/`.
 - **Chats**: `chatCreated`, `chatUpdated`, `chatDeleted`
 - **Messages**: `messageAdded`, `messageUpdated`, `messageDeleted`, `assistantMessageWithToolCalls`
 - **Queue**: `queueMessageAdded`, `queueMessageUpdated`, `queueMessageDeleted`
-- **Streams**: `streamChunk` (delta type: reasoningDelta/contentDelta/toolCallDelta), `streamFinished`
+- **Streams**: `streamChunk` (delta type: reasoningDelta/contentDelta/toolCallDelta; carries strictly increasing per-stream `seq`), `streamFinished` (carries final `seq`)
 - **Plugins**: `pluginRegistered`, `pluginUpdated`, `pluginRemoved`
 - **Plugin states**: `pluginStateChanged`, `pluginStateRemoved`
 - **Tools**: `toolsUpdated`

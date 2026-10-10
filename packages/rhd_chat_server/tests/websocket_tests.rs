@@ -1151,6 +1151,154 @@ async fn test_stream_finish_delivers_to_subscribers() {
     assert!(result.is_ok(), "Did not receive streamFinished event");
 }
 
+/// Test: a repeated streamSubscribe from the same connection replaces the old
+/// subscription instead of duplicating delivery — each chunk arrives exactly
+/// once, with strictly increasing seq.
+#[tokio::test]
+async fn test_stream_duplicate_subscribe_delivers_single_copy() {
+    let (port, _handle) = start_test_server().await;
+
+    let client1 = connect_client(port).await;
+    let client2 = connect_client(port).await;
+
+    let create_result = client1
+        .create_chat(CreateChatParams {
+            title: "Dup Subscribe Test".to_string(),
+            tags: vec![],
+        })
+        .await
+        .unwrap();
+    let chat_id = create_result.chat_id;
+
+    // Client2 subscribes twice from the same connection (e.g. frontend
+    // re-entering the chat mid-stream)
+    client2
+        .stream_subscribe(rhd_chat_api::StreamSubscribeParams { chat_id })
+        .await
+        .unwrap();
+    let second = client2
+        .stream_subscribe(rhd_chat_api::StreamSubscribeParams { chat_id })
+        .await
+        .unwrap();
+    assert_eq!(second.seq, 0); // fresh stream, no chunks yet
+
+    // Collect chunk sequence numbers
+    let seqs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seqs_clone = seqs.clone();
+    let _cancel_token = client2.on_chat_event(chat_id, move |event| {
+        let seqs = seqs_clone.clone();
+        async move {
+            if let ChatEvent::StreamChunk(data) = event {
+                seqs.lock().await.push(data.seq);
+            }
+        }
+    });
+
+    // Push three chunks
+    for text in ["one", "two", "three"] {
+        client1
+            .stream_push(rhd_chat_api::StreamPushParams {
+                chat_id,
+                reasoning_content: None,
+                content: Some(text.to_string()),
+                tool_calls: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Wait until all three chunks arrive
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while seqs.lock().await.len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stream chunks"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Grace period: duplicates (one per extra subscription) would land here
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let received = seqs.lock().await;
+    assert_eq!(*received, vec![1, 2, 3], "expected exactly one copy of each chunk");
+}
+
+/// Test: streamUnsubscribe stops chunk delivery for that connection.
+#[tokio::test]
+async fn test_stream_unsubscribe_stops_delivery() {
+    let (port, _handle) = start_test_server().await;
+
+    let client1 = connect_client(port).await;
+    let client2 = connect_client(port).await;
+
+    let create_result = client1
+        .create_chat(CreateChatParams {
+            title: "Unsubscribe Test".to_string(),
+            tags: vec![],
+        })
+        .await
+        .unwrap();
+    let chat_id = create_result.chat_id;
+
+    client2
+        .stream_subscribe(rhd_chat_api::StreamSubscribeParams { chat_id })
+        .await
+        .unwrap();
+
+    let seqs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seqs_clone = seqs.clone();
+    let _cancel_token = client2.on_chat_event(chat_id, move |event| {
+        let seqs = seqs_clone.clone();
+        async move {
+            if let ChatEvent::StreamChunk(data) = event {
+                seqs.lock().await.push(data.seq);
+            }
+        }
+    });
+
+    // Push one chunk and confirm it arrives
+    client1
+        .stream_push(rhd_chat_api::StreamPushParams {
+            chat_id,
+            reasoning_content: None,
+            content: Some("before".to_string()),
+            tool_calls: None,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while seqs.lock().await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for first chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Unsubscribe, then push more — nothing should arrive
+    client2
+        .stream_unsubscribe(rhd_chat_api::StreamUnsubscribeParams { chat_id })
+        .await
+        .unwrap();
+
+    for text in ["after1", "after2"] {
+        client1
+            .stream_push(rhd_chat_api::StreamPushParams {
+                chat_id,
+                reasoning_content: None,
+                content: Some(text.to_string()),
+                tool_calls: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let received = seqs.lock().await;
+    assert_eq!(received.len(), 1, "no chunks should arrive after streamUnsubscribe");
+}
+
 /// Test: Message with isStreaming flag is correctly persisted and retrieved.
 #[tokio::test]
 async fn test_message_streaming_flags_persisted() {

@@ -87,6 +87,10 @@ pub async fn handle_connection(
         manager.unregister_connection(&connection_id);
     }
 
+    // Drop the connection's stream subscriptions so its forwarding channels
+    // close immediately instead of lingering until each stream finishes
+    stream_manager.remove_connection(&connection_id).await;
+
     // Wait for write task to finish
     let _ = write_task.await;
 

@@ -551,6 +551,17 @@ export async function streamSubscribe(chatId: number): Promise<StreamSubscribeRe
   return StreamSubscribeResultSchema.parse(data);
 }
 
+/**
+ * Unsubscribe the current connection from a chat stream.
+ *
+ * Stops server-side delivery of future `streamChunk` / `streamFinished`
+ * events for the chat to this connection. Best effort on stop/leave.
+ * @param chatId - Chat ID to unsubscribe from
+ */
+export async function streamUnsubscribe(chatId: number): Promise<void> {
+  await websocket.request('streamUnsubscribe', { chatId });
+}
+
 export interface StreamEventHandlers {
   onStreamChunk?: (data: StreamChunkData) => void;
   onStreamFinished?: (data: StreamFinishedData) => void;

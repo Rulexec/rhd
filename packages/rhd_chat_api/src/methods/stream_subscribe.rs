@@ -32,7 +32,8 @@ pub struct StreamSubscribeParams {
 ///   "reasoningContent": "Let me think...",
 ///   "content": "Hello world",
 ///   "toolCalls": [],
-///   "isFinished": false
+///   "isFinished": false,
+///   "seq": 7
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +47,11 @@ pub struct StreamSubscribeResult {
     pub tool_calls: Vec<StreamToolCallDelta>,
     /// Whether the stream has already finished.
     pub is_finished: bool,
+    /// Sequence number of the last chunk included in this snapshot.
+    ///
+    /// Subsequent `streamChunk` events carry strictly greater `seq` values;
+    /// consumers use this to seed a dedup cursor.
+    pub seq: u64,
 }
 
 #[cfg(test)]
@@ -69,12 +75,14 @@ mod tests {
             content: "Hello".to_string(),
             tool_calls: vec![],
             is_finished: false,
+            seq: 7,
         };
 
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"reasoningContent\":\"Thinking...\""));
         assert!(json.contains("\"content\":\"Hello\""));
         assert!(json.contains("\"isFinished\":false"));
+        assert!(json.contains("\"seq\":7"));
 
         let deserialized: StreamSubscribeResult = serde_json::from_str(&json).unwrap();
         assert_eq!(result, deserialized);

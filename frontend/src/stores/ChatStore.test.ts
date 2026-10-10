@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ChatStore } from './ChatStore.js';
 import type { ChatApi } from '../lib/api/ChatApi.js';
-import type { Chat, Message, StreamChunkData, StreamFinishedData } from '../lib/api/schemas.js';
+import type { Chat, Message, StreamChunkData, StreamFinishedData, StreamSubscribeResult } from '../lib/api/schemas.js';
 import type { ChatEventHandlers, QueueMessageEventHandlers, StreamEventHandlers } from '../lib/api/chatApiImpl.js';
 import * as chatApiImpl from '../lib/api/chatApiImpl.js';
 
@@ -325,7 +325,11 @@ describe('ChatStore', () => {
   
     beforeEach(() => {
       vi.clearAllMocks();
-  
+
+      // #stopStreaming detaches the server-side stream subscription (best
+      // effort); keep it silent and deterministic in all streaming tests.
+      vi.spyOn(chatApiImpl, 'streamUnsubscribe').mockResolvedValue(undefined);
+
       mockChatApi = {
         subscribeChat: vi.fn().mockResolvedValue(undefined),
         unsubscribeChat: vi.fn().mockResolvedValue(undefined),
@@ -392,7 +396,8 @@ describe('ChatStore', () => {
           content: 'Hello',
           reasoningContent: 'Thinking...',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
@@ -431,7 +436,8 @@ describe('ChatStore', () => {
           content: '',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
@@ -457,7 +463,8 @@ describe('ChatStore', () => {
           content: '',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         const onStreamEventsSpy = vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
@@ -483,7 +490,8 @@ describe('ChatStore', () => {
           content: 'Test',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         const cleanupFn = vi.fn();
@@ -518,7 +526,8 @@ describe('ChatStore', () => {
           content: '',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         let streamHandlers: StreamEventHandlers = {};
@@ -536,16 +545,18 @@ describe('ChatStore', () => {
         // Simulate stream chunk
         const chunk: StreamChunkData = {
           chatId: 1,
+          seq: 1,
           type: 'contentDelta',
           content: 'Hello'
         };
         streamHandlers.onStreamChunk!(chunk);
-  
+
         expect(store.streamingContent).toBe('Hello');
-  
+
         // Simulate another chunk
         const chunk2: StreamChunkData = {
           chatId: 1,
+          seq: 2,
           type: 'contentDelta',
           content: ' World'
         };
@@ -566,7 +577,8 @@ describe('ChatStore', () => {
           content: '',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         let streamHandlers: StreamEventHandlers = {};
@@ -584,6 +596,7 @@ describe('ChatStore', () => {
         // Simulate reasoning chunk
         const chunk: StreamChunkData = {
           chatId: 1,
+          seq: 1,
           type: 'reasoningDelta',
           content: 'Thinking...'
         };
@@ -604,7 +617,8 @@ describe('ChatStore', () => {
           content: '',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         let streamHandlers: StreamEventHandlers = {};
@@ -622,17 +636,19 @@ describe('ChatStore', () => {
         // Simulate tool call chunk
         const chunk: StreamChunkData = {
           chatId: 1,
+          seq: 1,
           type: 'toolCallDelta',
           toolCalls: [{ id: '1', name: 'testTool', arguments: '{"arg":' }]
         };
         streamHandlers.onStreamChunk!(chunk);
-  
+
         expect(store.streamingToolCalls).toHaveLength(1);
         expect(store.streamingToolCalls[0]).toEqual({ id: '1', name: 'testTool', arguments: '{"arg":' });
-  
+
         // Simulate continuation of same tool call
         const chunk2: StreamChunkData = {
           chatId: 1,
+          seq: 2,
           type: 'toolCallDelta',
           toolCalls: [{ id: '1', name: 'testTool', arguments: '"value"}' }]
         };
@@ -654,7 +670,8 @@ describe('ChatStore', () => {
           content: 'Test',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         let streamHandlers: StreamEventHandlers = {};
@@ -672,15 +689,93 @@ describe('ChatStore', () => {
         expect(store.streamingIsFinished).toBe(false);
   
         // Simulate stream finished
-        const finished: StreamFinishedData = { chatId: 1 };
+        const finished: StreamFinishedData = { chatId: 1, seq: 0 };
         streamHandlers.onStreamFinished!(finished);
   
         expect(store.streamingIsFinished).toBe(true);
   
         dispose();
       });
+      it('should drop duplicate chunks by sequence number', async () => {
+        vi.mocked(mockChatApi.getChat).mockResolvedValueOnce({
+          chat: mockChat,
+          messages: [streamingMessage]
+        });
+
+        // Snapshot already includes one chunk (seq 1)
+        vi.spyOn(chatApiImpl, 'streamSubscribe').mockResolvedValueOnce({
+          content: 'first',
+          reasoningContent: '',
+          toolCalls: [],
+          isFinished: false,
+          seq: 1
+        });
+
+        let streamHandlers: StreamEventHandlers = {};
+        vi.spyOn(chatApiImpl, 'onStreamEvents').mockImplementation((_chatId, handlers) => {
+          streamHandlers = handlers;
+          return () => {};
+        });
+
+        const dispose = store.init();
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(store.streamingContent).toBe('first');
+
+        // Duplicate delivery of the same chunk (same seq) — dropped
+        streamHandlers.onStreamChunk!({ chatId: 1, seq: 1, type: 'contentDelta', content: 'first' });
+        // Stale chunk from an older position — dropped
+        streamHandlers.onStreamChunk!({ chatId: 1, seq: 0, type: 'contentDelta', content: 'stale' });
+        expect(store.streamingContent).toBe('first');
+
+        // New chunk applies exactly once
+        streamHandlers.onStreamChunk!({ chatId: 1, seq: 2, type: 'contentDelta', content: ' second' });
+        streamHandlers.onStreamChunk!({ chatId: 1, seq: 2, type: 'contentDelta', content: ' second' });
+        expect(store.streamingContent).toBe('first second');
+
+        dispose();
+      });
+
+      it('should drop streamFinished from an older stream by sequence number', async () => {
+        vi.mocked(mockChatApi.getChat).mockResolvedValueOnce({
+          chat: mockChat,
+          messages: [streamingMessage]
+        });
+
+        // Snapshot reflects five applied chunks
+        vi.spyOn(chatApiImpl, 'streamSubscribe').mockResolvedValueOnce({
+          content: 'accumulated',
+          reasoningContent: '',
+          toolCalls: [],
+          isFinished: false,
+          seq: 5
+        });
+
+        let streamHandlers: StreamEventHandlers = {};
+        vi.spyOn(chatApiImpl, 'onStreamEvents').mockImplementation((_chatId, handlers) => {
+          streamHandlers = handlers;
+          return () => {};
+        });
+
+        const dispose = store.init();
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(store.streamingIsFinished).toBe(false);
+
+        // Finished from an older stream (seq below the snapshot) — dropped
+        streamHandlers.onStreamFinished!({ chatId: 1, seq: 3 });
+        expect(store.streamingIsFinished).toBe(false);
+
+        // Finished matching the current stream — applied
+        streamHandlers.onStreamFinished!({ chatId: 1, seq: 5 });
+        expect(store.streamingIsFinished).toBe(true);
+
+        dispose();
+      });
     });
-  
+
     describe('streaming lifecycle', () => {
       it('should stop streaming when streaming message is removed', async () => {
         vi.mocked(mockChatApi.getChat).mockResolvedValueOnce({
@@ -692,7 +787,8 @@ describe('ChatStore', () => {
           content: 'Test',
           reasoningContent: '',
           toolCalls: [],
-          isFinished: false
+          isFinished: false,
+          seq: 0
         });
   
         const cleanupFn = vi.fn();
@@ -724,7 +820,148 @@ describe('ChatStore', () => {
         expect(cleanupFn).toHaveBeenCalled();
         expect(store.streamingContent).toBe('');
         expect(store.streamingIsFinished).toBe(true);
-  
+
+        dispose();
+      });
+
+      it('should discard a stale overlapping subscribe (generation guard)', async () => {
+        vi.mocked(mockChatApi.getChat)
+          .mockResolvedValueOnce({ chat: mockChat, messages: [streamingMessage] })
+          .mockResolvedValueOnce({ chat: mockChat, messages: [streamingMessage] });
+
+        const staleResult: StreamSubscribeResult = {
+          content: 'stale',
+          reasoningContent: '',
+          toolCalls: [],
+          isFinished: false,
+          seq: 0
+        };
+        let resolveStale: (value: StreamSubscribeResult) => void = () => {};
+        const stalePromise = new Promise<StreamSubscribeResult>((resolve) => {
+          resolveStale = resolve;
+        });
+
+        const subscribeSpy = vi.spyOn(chatApiImpl, 'streamSubscribe')
+          .mockImplementationOnce(() => stalePromise)
+          .mockResolvedValueOnce({
+            content: 'fresh',
+            reasoningContent: '',
+            toolCalls: [],
+            isFinished: false,
+            seq: 3
+          });
+
+        const onStreamEventsSpy = vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
+
+        const dispose = store.init();
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        // First subscribe is pending; no listeners registered yet
+        expect(subscribeSpy).toHaveBeenCalledTimes(1);
+        expect(onStreamEventsSpy).not.toHaveBeenCalled();
+
+        // Re-select the chat: clear → stop (invalidates attempt #1) → reload → attempt #2
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        // The fresh subscribe completed and registered listeners exactly once
+        expect(subscribeSpy).toHaveBeenCalledTimes(2);
+        expect(onStreamEventsSpy).toHaveBeenCalledTimes(1);
+        expect(store.streamingContent).toBe('fresh');
+
+        // The stale subscribe resolves late — it must not register listeners or clobber state
+        resolveStale(staleResult);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(onStreamEventsSpy).toHaveBeenCalledTimes(1);
+        expect(store.streamingContent).toBe('fresh');
+
+        dispose();
+      });
+
+      it('should not re-subscribe when the streaming message object is replaced', async () => {
+        vi.mocked(mockChatApi.getChat).mockResolvedValueOnce({
+          chat: mockChat,
+          messages: [streamingMessage]
+        });
+
+        const subscribeSpy = vi.spyOn(chatApiImpl, 'streamSubscribe').mockResolvedValue({
+          content: '',
+          reasoningContent: '',
+          toolCalls: [],
+          isFinished: false,
+          seq: 0
+        });
+        const onStreamEventsSpy = vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
+
+        let handlers: ChatEventHandlers = {};
+        vi.mocked(mockChatApi.onChatEvents).mockImplementation((_chatId, h) => {
+          handlers = h;
+          return () => {};
+        });
+
+        const dispose = store.init();
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+        // messageUpdated replaces the streaming message object (same chat, still streaming)
+        handlers.onMessageUpdated!({
+          chatId: 1,
+          message: { ...streamingMessage, content: 'partial' },
+          chatVersion: 2
+        });
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        // No re-subscribe: the reaction is keyed by chat id, not message identity
+        expect(subscribeSpy).toHaveBeenCalledTimes(1);
+        expect(onStreamEventsSpy).toHaveBeenCalledTimes(1);
+
+        dispose();
+      });
+
+      it('should call streamUnsubscribe when streaming stops', async () => {
+        vi.mocked(mockChatApi.getChat).mockResolvedValueOnce({
+          chat: mockChat,
+          messages: [streamingMessage]
+        });
+
+        vi.spyOn(chatApiImpl, 'streamSubscribe').mockResolvedValueOnce({
+          content: 'Test',
+          reasoningContent: '',
+          toolCalls: [],
+          isFinished: false,
+          seq: 0
+        });
+        vi.spyOn(chatApiImpl, 'onStreamEvents').mockReturnValue(() => {});
+
+        const unsubscribeSpy = vi.spyOn(chatApiImpl, 'streamUnsubscribe').mockResolvedValue(undefined);
+
+        let handlers: ChatEventHandlers = {};
+        vi.mocked(mockChatApi.onChatEvents).mockImplementation((_chatId, h) => {
+          handlers = h;
+          return () => {};
+        });
+
+        const dispose = store.init();
+        await store.selectChat(1);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(store.streamingContent).toBe('Test');
+        expect(unsubscribeSpy).not.toHaveBeenCalled();
+
+        // Streaming message finishes → reaction stops streaming → server unsubscribe
+        handlers.onMessageUpdated!({
+          chatId: 1,
+          message: { ...streamingMessage, isStreaming: false, isFinished: true },
+          chatVersion: 2
+        });
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(unsubscribeSpy).toHaveBeenCalledWith(1);
+
         dispose();
       });
     });

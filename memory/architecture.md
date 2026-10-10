@@ -38,9 +38,12 @@
 - Handles chat persistence, message streaming, and plugin management
 - Uses `rhd_db` for data persistence
 - **StreamManager**: In-memory manager for active streams. Keyed by chat ID (1:1 relationship). Supports:
-  - `push(chat_id, reasoning_delta, content_delta, tool_calls_delta)` — Accumulate deltas and notify subscribers.
-  - `subscribe_and_get(chat_id)` — Atomically return current state and subscribe to future chunks.
-  - `finish(chat_id)` — Finalize stream, notify subscribers, and clean up.
+  - `push(chat_id, reasoning_delta, content_delta, tool_calls_delta)` — Accumulate deltas, bump the per-stream `seq`, and notify subscribers (`StreamMessage { seq, chunk }`).
+  - `subscribe_and_get(chat_id, connection_id)` — Atomically return current state (incl. `seq`) and subscribe to future chunks. Subscribers are tracked per connection: a repeat subscribe from the same connection replaces its old subscription (the dropped sender closes the old forwarding channel) — this is the server-side duplicate-delivery guard.
+  - `unsubscribe(chat_id, connection_id)` — Remove the connection's subscription (`streamUnsubscribe` method; also used by the frontend when leaving a chat mid-stream).
+  - `remove_connection(connection_id)` — Drop the connection's subscriptions from all streams; called from `handle_connection` on disconnect.
+  - `finish(chat_id)` — Finalize stream, notify subscribers with the final `seq`, and clean up.
+  - The forwarding task spawned per `streamSubscribe` exits on `Finished`, on `streamUnsubscribe`, or when `send_to_connection` reports the connection gone (it returns `bool`).
 - **Plugin state handlers** (`handlers/plugin_state.rs`): implement the five state methods; broadcast `pluginStateChanged`/`pluginStateRemoved` to all plugin-state subscribers. Write operations require the connection's registered plugin id.
 - `SubscriptionManager.plugin_states_subscribers`: connection set subscribed to plugin state events. `subscribe_plugin_states` registers the connection under the write lock BEFORE reading the catch-up snapshot (register-before-snapshot atomicity): a change landing in between is either already in the snapshot or delivered as a live event; duplicates are made harmless by client-side version gating.
 - States survive plugin disconnect (rows persist; consumers treat them as "last known" for inactive plugins); FK cascade deletes them with the plugin on `removePlugin`.
