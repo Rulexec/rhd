@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use rhd_ai_proxy::config::{Logging, ModelConfig, Proxy as ProxyConfig, Target};
+use rhd_ai_proxy::config::{Logging, ModelConfig, Proxy as ProxyConfig, Retry, Target};
 use rhd_ai_proxy::logging::{LoggingDb, LoggingError};
 use rhd_ai_proxy::proxy::{build_router, ProxyState};
 
@@ -99,6 +99,15 @@ async fn spawn_proxy(
     models: HashMap<String, ModelConfig>,
     logging_dir: PathBuf,
 ) -> (u16, PathBuf) {
+    spawn_proxy_with_retry(target_path, models, None, logging_dir).await
+}
+
+async fn spawn_proxy_with_retry(
+    target_path: String,
+    models: HashMap<String, ModelConfig>,
+    retry: Option<Retry>,
+    logging_dir: PathBuf,
+) -> (u16, PathBuf) {
     let db_path = logging_dir.join("chats.sqlite3");
     let config = ProxyConfig {
         port: 0,
@@ -107,6 +116,7 @@ async fn spawn_proxy(
             api_key: None,
         },
         models,
+        retry,
         logging: Some(Logging { path: logging_dir }),
     };
     let state = Arc::new(ProxyState::new(&config).unwrap());
@@ -364,6 +374,54 @@ async fn records_upstream_send_failure() {
     assert_eq!(raw_response, Some(Vec::<u8>::new()));
     // The chat and the harness's request were still recorded.
     assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM chats"), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn records_timeout_exhaustion_failure() {
+    // Retry configured, upstream never responds: every attempt times out, the
+    // client gets 504, and the log row records the timeout with attempt count.
+    async fn hanging_handler() -> Response {
+        std::future::pending::<()>().await;
+        unreachable!("hanging upstream never responds");
+    }
+    let addr = spawn_upstream(Router::new().fallback(hanging_handler)).await;
+    let dir = temp_logging_dir("timeout_failure");
+    let (port, db_path) = spawn_proxy_with_retry(
+        target_base(addr),
+        HashMap::new(),
+        Some(Retry {
+            response_timeout_secs: 1,
+            max_attempts: 2,
+        }),
+        dir.clone(),
+    )
+    .await;
+
+    let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
+    let response = post_json(port, "/v1/chat/completions", &serde_json::to_vec(&body).unwrap())
+        .await;
+    assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
+
+    let conn = wait_for(&db_path, |conn| {
+        scalar_i64(conn, "SELECT COUNT(*) FROM requests WHERE error IS NOT NULL") == 1
+    })
+    .await;
+    let (status, error): (Option<i64>, String) = conn
+        .query_row("SELECT status, error FROM requests", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(status, None);
+    assert!(
+        error.contains("upstream response timeout"),
+        "error should mention the timeout: {error}"
+    );
+    assert!(
+        error.contains("2 attempts"),
+        "error should mention attempt count: {error}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

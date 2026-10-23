@@ -1,10 +1,12 @@
-//! HTTP forwarding: URL building, header filtering, request forwarding, streaming pass-through.
+//! HTTP forwarding: URL building, header filtering, request forwarding (with
+//! optional upstream timeout + transparent retry), streaming pass-through.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::HeaderName;
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -25,8 +27,17 @@ pub struct ProxyState {
     /// Resolved API key token, if configured. Sent as `Authorization: Bearer <token>`
     /// on every forwarded request, overriding any client-supplied `Authorization` header.
     api_key: Option<String>,
+    /// Resolved `proxy.retry` policy, if configured.
+    retry: Option<RetryPolicy>,
     /// Chat logging database, when `proxy.logging` is configured.
     logging: Option<Arc<LoggingDb>>,
+}
+
+/// Resolved `proxy.retry` configuration in runtime form.
+#[derive(Debug, Clone)]
+struct RetryPolicy {
+    response_timeout: Duration,
+    max_attempts: u32,
 }
 
 impl ProxyState {
@@ -35,11 +46,16 @@ impl ProxyState {
             Some(logging) => Some(Arc::new(LoggingDb::open(&logging.path)?)),
             None => None,
         };
+        let retry = config.retry.as_ref().map(|retry| RetryPolicy {
+            response_timeout: Duration::from_secs(retry.response_timeout_secs),
+            max_attempts: retry.max_attempts,
+        });
         Ok(Self {
             client: reqwest::Client::new(),
             target_base: config.target_url()?,
             models: config.models.clone(),
             api_key: config.api_key()?,
+            retry,
             logging,
         })
     }
@@ -99,47 +115,145 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
         None => tracing::debug!(path = %normalized_path, "no extraBody override applied"),
     }
 
-    let mut builder = state.client.request(parts.method, target_url.clone());
+    // Pre-collect forwardable headers once; the retry loop rebuilds a fresh
+    // upstream request from them on every attempt (HeaderName/HeaderValue
+    // clones are cheap). When an API key is configured it is injected as
+    // `Authorization: Bearer <token>` per attempt, so drop any client-supplied
+    // `authorization` header to avoid sending both.
     let has_api_key = state.api_key.is_some();
-    for (name, value) in parts.headers {
-        let Some(name) = name else { continue };
-        // When an API key is configured it is injected as `Authorization: Bearer <token>`
-        // below, so drop any client-supplied `authorization` header to avoid sending both.
+    let mut forward_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    for (name, value) in &parts.headers {
         if has_api_key && name.as_str() == "authorization" {
             continue;
         }
-        if is_forwardable_request_header(&name) {
-            builder = builder.header(name, value);
+        if is_forwardable_request_header(name) {
+            forward_headers.push((name.clone(), value.clone()));
         }
     }
-    if let Some(token) = &state.api_key {
-        builder = builder.header("authorization", format!("Bearer {token}"));
-    }
-    builder = build_timed_forward_body(builder, outcome.body, &timings);
 
-    timings.mark_send_started();
-    match builder.send().await {
+    // Retry (timeout + attempts) applies to completions paths only; everything
+    // else forwards exactly as before: one attempt, no timeout.
+    let policy = state
+        .retry
+        .as_ref()
+        .filter(|_| is_completions_path(&normalized_path));
+
+    match send_upstream(
+        &state,
+        parts.method,
+        target_url.clone(),
+        &forward_headers,
+        &outcome.body,
+        policy,
+        &timings,
+    )
+    .await
+    {
         Ok(upstream) => {
             timings.mark_response_headers();
             tracing::info!(
                 status = %upstream.status(),
                 ttfb_ms = timings.ttfb_elapsed(),
+                attempts = timings.attempts(),
                 "upstream responded"
             );
             pipe_upstream_response(upstream, logging, timings).await
         }
-        Err(err) => {
-            tracing::error!(%err, %target_url, "upstream request failed");
+        Err(failure) => {
+            let (status, message) = match &failure {
+                UpstreamFailure::Timeout { attempts, timeout } => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "upstream response timeout after {attempts} attempts ({}s each)",
+                        timeout.as_secs()
+                    ),
+                ),
+                UpstreamFailure::Transport { err, attempts } => (
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request failed after {attempts} attempts: {err}"),
+                ),
+            };
+            tracing::error!(%target_url, %message, "upstream exchange failed");
             if let Some(ctx) = logging {
-                fail_logging(ctx, format!("upstream request failed: {err}")).await;
+                fail_logging(ctx, message.clone()).await;
             } else {
                 timings.emit_summary();
             }
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("upstream request failed: {err}"),
-            )
-                .into_response()
+            (status, message).into_response()
+        }
+    }
+}
+
+/// How the upstream send ultimately failed after all attempts.
+enum UpstreamFailure {
+    /// Every attempt timed out waiting for response headers.
+    Timeout { attempts: u32, timeout: Duration },
+    /// Every attempt failed with a transport error; carries the last one.
+    Transport { err: reqwest::Error, attempts: u32 },
+}
+
+/// Sends the request upstream, applying the retry policy when configured.
+///
+/// Each attempt rebuilds a fresh request from the pre-collected headers and a
+/// cloned body slice; a timed-out attempt is aborted by dropping the `send`
+/// future (reqwest closes the in-flight connection — mid-response connections
+/// never return to the pool). Response-header timeouts and transport errors
+/// are retried; any received HTTP response (including 4xx/5xx) is returned
+/// as-is. `policy = None` performs a single attempt with no timeout — wire
+/// behavior identical to the pre-retry proxy.
+async fn send_upstream(
+    state: &ProxyState,
+    method: Method,
+    target_url: Url,
+    headers: &[(HeaderName, HeaderValue)],
+    body: &[u8],
+    policy: Option<&RetryPolicy>,
+    timings: &Arc<ExchangeTimings>,
+) -> Result<reqwest::Response, UpstreamFailure> {
+    let (response_timeout, max_attempts) = match policy {
+        Some(policy) => (Some(policy.response_timeout), policy.max_attempts),
+        None => (None, 1),
+    };
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let mut builder = state.client.request(method.clone(), target_url.clone());
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        if let Some(token) = &state.api_key {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder = build_timed_forward_body(builder, body.to_vec(), timings);
+
+        timings.mark_send_started();
+        let outcome = match response_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, builder.send()).await {
+                Ok(outcome) => outcome,
+                Err(_elapsed) => {
+                    if attempt < max_attempts {
+                        tracing::warn!(attempt, max_attempts, "upstream response timeout, retrying");
+                        continue;
+                    }
+                    timings.set_attempts(attempt);
+                    return Err(UpstreamFailure::Timeout { attempts: attempt, timeout });
+                }
+            },
+            None => builder.send().await,
+        };
+        match outcome {
+            Ok(response) => {
+                timings.set_attempts(attempt);
+                return Ok(response);
+            }
+            Err(err) => {
+                if attempt < max_attempts {
+                    tracing::warn!(attempt, max_attempts, %err, "upstream request failed, retrying");
+                    continue;
+                }
+                timings.set_attempts(attempt);
+                return Err(UpstreamFailure::Transport { err, attempts: attempt });
+            }
         }
     }
 }

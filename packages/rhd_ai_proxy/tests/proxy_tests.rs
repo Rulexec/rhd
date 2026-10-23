@@ -1,4 +1,6 @@
 //! End-to-end tests: proxy in front of local upstream servers.
+//!
+//! Timeout/retry behavior lives in `retry_tests.rs`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -20,6 +22,7 @@ use rhd_ai_proxy::proxy::{build_router, ProxyState};
 
 // ─── Echo upstream ───
 
+#[derive(Clone)]
 struct ReceivedRequest {
     host: String,
     path: String,
@@ -143,6 +146,7 @@ async fn spawn_proxy_with_key(
             api_key: api_key.map(ApiKey::Literal),
         },
         models,
+        retry: None,
         logging: None,
     };
     let state = Arc::new(ProxyState::new(&config).unwrap());

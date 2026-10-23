@@ -24,6 +24,7 @@ struct TimingSlots {
     first_chunk: Option<Instant>,
     stream_done: Option<Instant>,
     db_persist: Option<Instant>,
+    attempts: Option<u32>,
     request_id: Option<i64>,
     chat_id: Option<i64>,
 }
@@ -128,6 +129,22 @@ impl ExchangeTimings {
         slots.chat_id.get_or_insert(chat_id);
     }
 
+    /// Records how many upstream attempts the exchange needed (1 = no retry).
+    /// First write wins, like every timing slot.
+    ///
+    /// Because `send_started`/`response_headers` are also first-mark-wins, a
+    /// retried exchange reports `provider_ttfb_ms` spanning all attempts —
+    /// the client-perceived TTFB, which is what the summary is for.
+    pub fn set_attempts(&self, attempts: u32) {
+        let mut slots = self.slots.lock().unwrap();
+        slots.attempts.get_or_insert(attempts);
+    }
+
+    /// Number of upstream attempts recorded for this exchange.
+    pub fn attempts(&self) -> Option<u32> {
+        self.slots.lock().unwrap().attempts
+    }
+
     /// Time from `send()` to response headers, in ms — the provider
     /// time-to-first-byte (includes request upload).
     pub fn ttfb_elapsed(&self) -> Option<f64> {
@@ -190,13 +207,14 @@ impl ExchangeTimings {
     /// subset of boundaries filled; unreached phases render as `None`.
     pub fn emit_summary(&self) {
         let durations = self.summary_durations();
-        let (request_id, chat_id) = {
+        let (request_id, chat_id, attempts) = {
             let slots = self.slots.lock().unwrap();
-            (slots.request_id, slots.chat_id)
+            (slots.request_id, slots.chat_id, slots.attempts)
         };
         tracing::info!(
             request_id,
             chat_id,
+            attempts,
             client_body_ms = durations.client_body_ms,
             db_record_ms = durations.db_record_ms,
             transform_ms = durations.transform_ms,
@@ -313,5 +331,15 @@ mod tests {
         timings.set_ids(9, 9);
         let slots = timings.slots.lock().unwrap();
         assert_eq!((slots.request_id, slots.chat_id), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn set_attempts_first_write_wins() {
+        let (timings, _) = base();
+        assert_eq!(timings.attempts(), None);
+        timings.set_attempts(2);
+        timings.set_attempts(7);
+        assert_eq!(timings.attempts(), Some(2));
+        timings.emit_summary();
     }
 }

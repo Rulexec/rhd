@@ -13,6 +13,13 @@ proxy:
         provider:
           sort: throughput
           max_price: {"prompt": 1, "completion": 2}
+  # Optional: abort + transparently retry completions requests when the
+  # provider sends no response headers within responseTimeoutSecs.
+  # maxAttempts (total attempts incl. original) defaults to 3; omit the whole
+  # section to disable timeouts and retries.
+  # retry:
+  #   responseTimeoutSecs: 120
+  #   maxAttempts: 3
   # Optional: record every completions chat into a SQLite database.
   # Path is a folder, resolved relative to this config file.
   logging:

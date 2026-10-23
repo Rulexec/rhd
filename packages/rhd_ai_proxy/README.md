@@ -24,7 +24,9 @@ records every completions chat into a SQLite database for inspection and debuggi
    - When `proxy.logging` is configured, completions requests are recorded into a SQLite
      database (see [Chat logging](#chat-logging)).
 3. Pipes the upstream response (status, headers, raw byte stream) back to the client, so SSE
-   streaming works with no buffering. Upstream connection failures produce `502 Bad Gateway`.
+   streaming works with no buffering. Upstream connection failures produce `502 Bad Gateway`;
+   with `proxy.retry` configured, completions requests that get no response headers in time are
+   aborted and transparently retried (see [Upstream timeout & retry](#upstream-timeout--retry)).
 
 ## Configuration
 
@@ -42,6 +44,11 @@ proxy:
         provider:
           sort: throughput
           max_price: {"prompt": 1, "completion": 2}
+  # Optional: abort + transparently retry completions requests when the
+  # provider sends no response headers within responseTimeoutSecs.
+  retry:
+    responseTimeoutSecs: 120
+    maxAttempts: 3
   # Optional: record every completions chat into a SQLite database.
   logging:
     path: ./proxy-logs
@@ -51,6 +58,8 @@ proxy:
 - `target.path` must be an absolute `http(s)` URL.
 - `target.apiKey` is optional. When set, it overrides any client-supplied `Authorization` header.
 - `models` is optional; model keys are matched exactly against the request body's `model` field.
+- `retry` is optional and disabled when omitted. `responseTimeoutSecs` must be ≥ 1;
+  `maxAttempts` (total attempts, `1` = no retry) defaults to `3`.
 - `logging.path` is a folder for the database file (`chats.sqlite3`); relative paths are resolved
   against the config file location. The folder is created when missing. Omit the section to
   disable logging entirely.
@@ -71,6 +80,36 @@ Forwarded to target:
 {"model": "z-ai/glm-5.3", "messages": [{"role": "user", "content": "Hello"}],
  "provider": {"sort": "throughput", "max_price": {"prompt": 1, "completion": 2}}}
 ```
+
+## Upstream timeout & retry
+
+With `proxy.retry` configured, the proxy bounds how long it waits for the provider to start
+responding on completions endpoints, and retries transparently when that bound is exceeded —
+the client sees a single clean exchange and never learns a retry happened (the request body is
+buffered in the proxy, and nothing is sent to the client before upstream response headers
+arrive).
+
+| Upstream outcome | Retried? |
+|---|---|
+| No response headers within `responseTimeoutSecs` | yes — attempt aborted and resent |
+| Transport error (connection refused / reset / TLS) | yes |
+| HTTP response received (any status, incl. 429/5xx) | no — piped through unchanged |
+
+Semantics:
+
+- `maxAttempts` is the **total** attempt count (original + retries), default `3`. Worst-case
+  client wait is `responseTimeoutSecs × maxAttempts`.
+- Applies to completions paths only (`/chat/completions`, `/completions`); every other path
+  (e.g. `GET /v1/models`) keeps the no-timeout behavior regardless of configuration.
+- All attempts timing out → `504 Gateway Timeout` with the attempt count in the body; all
+  attempts failing with transport errors → `502 Bad Gateway` (same as an unreachable upstream,
+  plus the attempt count).
+- Retries are immediate (no backoff). Each aborted attempt drops its upstream connection.
+- Retries are invisible in the logging database: one request row per client request, with the
+  final outcome (a timeout-exhausted exchange records the timeout in `error`). The per-retry
+  `warn` lines and the `attempts` field in the exchange timing summary are visible via `tracing`.
+- `provider_ttfb_ms` in the timing summary spans all attempts for a retried exchange — the
+  client-perceived time-to-first-byte.
 
 ## Usage
 
@@ -223,7 +262,10 @@ Per request (via `tracing`, level controlled by `RUST_LOG`, default `info`):
 - `incoming request` — method and path.
 - `applied model extraBody override` — model name and target URL, when an override was merged
   (`debug`-level `no extraBody override applied` otherwise).
-- `upstream responded` — upstream status code; `upstream request failed` (error) on connect failures.
+- `upstream response timeout, retrying` / `upstream request failed, retrying` (warn) — per
+  aborted retry attempt, when `proxy.retry` is configured.
+- `upstream responded` — upstream status code, `ttfb_ms`, and attempt count;
+  `upstream exchange failed` (error) on terminal timeout/transport failure.
 - `chat logging enabled` — database path, when `proxy.logging` is configured.
 
 ## Development
@@ -234,7 +276,9 @@ cargo test -p rhd_ai_proxy
 
 Integration tests run the proxy against local echo/SSE upstreams and cover path mapping, `Host`
 rewrite, `extraBody` injection, header passthrough, query preservation, incremental SSE streaming,
-error passthrough, and `502` on unreachable upstream. Logging integration tests
+error passthrough, `502` on unreachable upstream, and the timeout/retry mechanism (transparent
+retry with byte-identical resends, `504` on exhaustion, transport-error retries, completions-only
+gating, and the disabled-by-default wait-forever behavior). Logging integration tests
 (`tests/logging_tests.rs`) cover chat classification (continuations, retries, sub-chat subsets
 branching into separate chats, edited-history forks), raw + assembled storage for streaming and
 non-streaming responses, tool-call and tool-result persistence to `messages`, upstream failure

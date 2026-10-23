@@ -44,7 +44,7 @@ A `children` entry for the sub-chat plugin (the binary takes CLI args only — n
 
 ## AI Proxy
 
-`packages/rhd_ai_proxy/src/config.rs`: YAML config with `Proxy`, `Target`, `EnvApiKey`, `ModelConfig` structs; strict parsing via `deny_unknown_fields`.
+`packages/rhd_ai_proxy/src/config.rs`: YAML config with `Proxy`, `Target`, `EnvApiKey`, `ModelConfig`, `Retry` structs; strict parsing via `deny_unknown_fields`. Optional `proxy.retry` (`responseTimeoutSecs` ≥ 1, `maxAttempts` default 3, disabled when omitted) aborts and transparently retries completions requests that get no upstream response headers in time — terminal `504` on timeout exhaustion, `502` on transport exhaustion; other paths are never timed out or retried.
 
 ## CLI (`rhd_app`)
 
