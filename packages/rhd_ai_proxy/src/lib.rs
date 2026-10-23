@@ -4,4 +4,5 @@
 pub mod config;
 pub mod logging;
 pub mod proxy;
+pub mod timing;
 pub mod transform;

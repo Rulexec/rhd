@@ -15,6 +15,7 @@ use futures_util::{Stream, StreamExt};
 use crate::logging::chat_match::extract_candidate;
 use crate::logging::db::{now_rfc3339, LoggingDb, NewRequest, RequestCompletion};
 use crate::logging::sse::{assemble_sse_message, extract_message_json};
+use crate::timing::ExchangeTimings;
 
 /// In-flight logging state for one proxied request.
 pub struct LoggingContext {
@@ -25,6 +26,9 @@ pub struct LoggingContext {
     /// sequence position in the chat's `messages`.
     response_seq: i64,
     started: Instant,
+    /// Shared exchange timing; used to emit the final timing summary after the
+    /// response is persisted.
+    timings: Arc<ExchangeTimings>,
 }
 
 /// Starts logging a completions request: extracts the chat candidate, records the
@@ -38,7 +42,7 @@ pub async fn start_logging(
     method: &str,
     path: &str,
     raw_body: &[u8],
-    started: Instant,
+    timings: Arc<ExchangeTimings>,
 ) -> Option<LoggingContext> {
     let candidate = extract_candidate(raw_body)?;
     let request = NewRequest {
@@ -66,12 +70,15 @@ pub async fn start_logging(
                 classification = ?outcome.classification,
                 "logged incoming request"
             );
+            timings.set_ids(outcome.request_id, outcome.chat_id);
+            let started = timings.request_received();
             Some(LoggingContext {
                 db,
                 request_id: outcome.request_id,
                 chat_id: outcome.chat_id,
                 response_seq,
                 started,
+                timings,
             })
         }
         Ok(Err(err)) => {
@@ -89,14 +96,18 @@ pub async fn start_logging(
 /// client body unchanged while accumulating the raw bytes, then persists the exchange
 /// once the upstream stream ends.
 ///
-/// The capture task drains the upstream independently of client consumption: when the
-/// client stops reading early (e.g. a satisfied `content-length` or a disconnect), the
-/// log record still completes — on disconnect it records what was received so far.
+/// With `ctx` set, the bytes are persisted to the logging database; without it, the
+/// task only records stream-boundary timings and emits the exchange summary. Either
+/// way the capture task drains the upstream independently of client consumption:
+/// when the client stops reading early (e.g. a satisfied `content-length` or a
+/// disconnect), the relay still completes — on disconnect it forwards what was
+/// received so far.
 pub fn capture_body<S>(
     upstream: S,
-    ctx: LoggingContext,
+    ctx: Option<LoggingContext>,
     status: u16,
     response_is_json: bool,
+    timings: Arc<ExchangeTimings>,
 ) -> Body
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -106,9 +117,16 @@ where
         let mut buffer: Vec<u8> = Vec::new();
         let mut upstream = std::pin::pin!(upstream);
         let mut stream_error: Option<String> = None;
+        let mut saw_first_chunk = false;
         while let Some(item) = upstream.next().await {
             match &item {
-                Ok(chunk) => buffer.extend_from_slice(chunk),
+                Ok(chunk) => {
+                    if !saw_first_chunk {
+                        saw_first_chunk = true;
+                        timings.mark_first_chunk();
+                    }
+                    buffer.extend_from_slice(chunk);
+                }
                 Err(err) => stream_error = Some(err.to_string()),
             }
             if tx.send(item).is_err() {
@@ -116,7 +134,13 @@ where
                 break;
             }
         }
-        finish_logging(ctx, Some(status), response_is_json, buffer, stream_error).await;
+        timings.mark_stream_done();
+        match ctx {
+            Some(ctx) => {
+                finish_logging(ctx, Some(status), response_is_json, buffer, stream_error).await;
+            }
+            None => timings.emit_summary(),
+        }
     });
     let body = async_stream::stream! {
         while let Some(item) = rx.recv().await {
@@ -131,7 +155,8 @@ pub async fn fail_logging(ctx: LoggingContext, error: String) {
     finish_logging(ctx, None, false, Vec::new(), Some(error)).await;
 }
 
-/// Persists the completed exchange on the blocking pool.
+/// Persists the completed exchange on the blocking pool, then records the
+/// persistence boundary and emits the exchange timing summary.
 async fn finish_logging(
     ctx: LoggingContext,
     status: Option<u16>,
@@ -150,6 +175,7 @@ async fn finish_logging(
     let request_id = ctx.request_id;
     let chat_id = ctx.chat_id;
     let response_seq = ctx.response_seq;
+    let timings = ctx.timings;
     let result = tokio::task::spawn_blocking(move || {
         db.complete_request(
             request_id,
@@ -173,6 +199,8 @@ async fn finish_logging(
             tracing::warn!(%err, request_id, chat_id, "response logging task panicked");
         }
     }
+    timings.mark_db_persist();
+    timings.emit_summary();
 }
 
 #[cfg(test)]
@@ -203,9 +231,15 @@ mod tests {
         });
         let raw = serde_json::to_vec(&body).unwrap();
 
-        let ctx = start_logging(db.clone(), "POST", "/v1/chat/completions", &raw, Instant::now())
-            .await
-            .expect("logging should start");
+        let ctx = start_logging(
+            db.clone(),
+            "POST",
+            "/v1/chat/completions",
+            &raw,
+            ExchangeTimings::start(),
+        )
+        .await
+        .expect("logging should start");
 
         let conn = rusqlite::Connection::open(dir.join("chats.sqlite3")).unwrap();
         let (count, title): (i64, String) = conn
@@ -244,9 +278,15 @@ mod tests {
         let dir = temp_dir("skip");
         let db = Arc::new(LoggingDb::open(&dir).unwrap());
         assert!(
-            start_logging(db, "POST", "/v1/models", b"{\"object\": \"list\"}", Instant::now())
-                .await
-                .is_none()
+            start_logging(
+                db,
+                "POST",
+                "/v1/models",
+                b"{\"object\": \"list\"}",
+                ExchangeTimings::start()
+            )
+            .await
+            .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

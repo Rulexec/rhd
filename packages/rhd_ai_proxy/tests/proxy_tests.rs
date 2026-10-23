@@ -287,6 +287,39 @@ async fn streams_sse_response_incrementally() {
 }
 
 #[tokio::test]
+async fn forwards_large_body_byte_identical_with_explicit_content_length() {
+    // Guards the timed forward-body wrapping: a ~1 MB body must arrive at the
+    // upstream byte-identical, framed with the exact content length (identity
+    // encoding, not chunked).
+    let upstream = EchoUpstream::new();
+    let addr = spawn_upstream(Router::new().fallback(echo_handler).with_state(upstream.clone())).await;
+    let proxy_port = spawn_proxy(target_base(addr), HashMap::new()).await;
+
+    let padding = "x".repeat(1_048_576);
+    let body = serde_json::to_vec(&json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": padding}]
+    }))
+    .unwrap();
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{proxy_port}/v1/chat/completions"
+        ))
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let received = upstream.received_request().await;
+    assert_eq!(received.body.len(), body.len());
+    assert_eq!(received.body, body);
+    assert_eq!(received.header("content-length"), Some(&*body.len().to_string()));
+}
+
+#[tokio::test]
 async fn forwards_upstream_error_status_and_body() {
     let addr = spawn_upstream(Router::new().fallback(error_handler)).await;
     let proxy_port = spawn_proxy(target_base(addr), HashMap::new()).await;

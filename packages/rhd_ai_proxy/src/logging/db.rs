@@ -9,6 +9,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -83,6 +84,11 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Elapsed duration in fractional milliseconds.
+fn ms(elapsed: std::time::Duration) -> f64 {
+    elapsed.as_secs_f64() * 1000.0
+}
+
 impl LoggingDb {
     /// Opens (or creates) the logging database in `dir`.
     ///
@@ -118,7 +124,10 @@ impl LoggingDb {
     ) -> Result<RecordOutcome, LoggingError> {
         let hashes = prefix_hashes(messages);
         let title = chat_title(messages, CHAT_TITLE_MAX_CHARS);
+        let lock_started = Instant::now();
         let mut conn = self.conn.lock().unwrap();
+        let lock_wait_ms = ms(lock_started.elapsed());
+        let tx_started = Instant::now();
         // IMMEDIATE takes the write lock up front so concurrent proxy processes queue
         // before reading, keeping classification race-free.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -144,6 +153,14 @@ impl LoggingDb {
         )?;
         append_history(&tx, chat_id, request_id, messages)?;
         tx.commit()?;
+        tracing::debug!(
+            op = "record",
+            request_id,
+            chat_id,
+            lock_wait_ms,
+            tx_ms = ms(tx_started.elapsed()),
+            "logging db write"
+        );
         Ok(RecordOutcome {
             request_id,
             chat_id,
@@ -161,7 +178,10 @@ impl LoggingDb {
         response_seq: i64,
         completion: &RequestCompletion,
     ) -> Result<(), LoggingError> {
+        let lock_started = Instant::now();
         let mut conn = self.conn.lock().unwrap();
+        let lock_wait_ms = ms(lock_started.elapsed());
+        let tx_started = Instant::now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE requests SET status = ?1, duration_ms = ?2, error = ?3, response_assembled = ?4
@@ -202,6 +222,13 @@ impl LoggingDb {
             append_response(&tx, chat_id, request_id, response_seq, &assembled)?;
         }
         tx.commit()?;
+        tracing::debug!(
+            op = "complete",
+            request_id,
+            lock_wait_ms,
+            tx_ms = ms(tx_started.elapsed()),
+            "logging db write"
+        );
         Ok(())
     }
 

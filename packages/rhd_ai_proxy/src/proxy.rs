@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::HeaderName;
 use axum::http::StatusCode;
@@ -14,6 +12,7 @@ use reqwest::Url;
 
 use crate::config::{ConfigError, ModelConfig, Proxy as ProxyConfig};
 use crate::logging::{capture_body, fail_logging, start_logging, LoggingContext, LoggingDb};
+use crate::timing::ExchangeTimings;
 use crate::transform::{inject_extra_body, is_completions_path, normalize_path};
 
 const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
@@ -52,25 +51,31 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
 }
 
 async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
+    let timings = ExchangeTimings::start();
     let (parts, body) = request.into_parts();
     tracing::info!(method = %parts.method, path = %parts.uri.path(), "incoming request");
     let normalized_path = normalize_path(parts.uri.path());
     let target_url =
         match build_target_url(&state.target_base, &normalized_path, parts.uri.query()) {
             Ok(url) => url,
-            Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+            Err(err) => {
+                timings.emit_summary();
+                return (StatusCode::BAD_GATEWAY, err).into_response();
+            }
         };
 
     let raw_body = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
+            timings.emit_summary();
             return (
                 StatusCode::BAD_REQUEST,
                 format!("failed to read request body: {err}"),
             )
-                .into_response()
+                .into_response();
         }
     };
+    timings.mark_body_read();
     // Start chat logging (completions paths only) before forwarding, so the harness's
     // original request is recorded even when the upstream exchange never completes.
     let logging = match &state.logging {
@@ -80,13 +85,15 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
                 parts.method.as_str(),
                 parts.uri.path(),
                 &raw_body,
-                Instant::now(),
+                Arc::clone(&timings),
             )
             .await
         }
         _ => None,
     };
+    timings.mark_db_record();
     let outcome = inject_extra_body(&normalized_path, &raw_body, &state.models);
+    timings.mark_transform();
     match &outcome.injected_model {
         Some(model) => tracing::info!(%model, %target_url, "applied model extraBody override"),
         None => tracing::debug!(path = %normalized_path, "no extraBody override applied"),
@@ -108,16 +115,25 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     if let Some(token) = &state.api_key {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
+    builder = build_timed_forward_body(builder, outcome.body, &timings);
 
-    match builder.body(outcome.body).send().await {
+    timings.mark_send_started();
+    match builder.send().await {
         Ok(upstream) => {
-            tracing::info!(status = %upstream.status(), "upstream responded");
-            pipe_upstream_response(upstream, logging).await
+            timings.mark_response_headers();
+            tracing::info!(
+                status = %upstream.status(),
+                ttfb_ms = timings.ttfb_elapsed(),
+                "upstream responded"
+            );
+            pipe_upstream_response(upstream, logging, timings).await
         }
         Err(err) => {
             tracing::error!(%err, %target_url, "upstream request failed");
             if let Some(ctx) = logging {
                 fail_logging(ctx, format!("upstream request failed: {err}")).await;
+            } else {
+                timings.emit_summary();
             }
             (
                 StatusCode::BAD_GATEWAY,
@@ -126,6 +142,32 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
                 .into_response()
         }
     }
+}
+
+/// Wraps the forward body in a single-chunk stream that records when reqwest
+/// hands it to the upstream connection (`upload_done` boundary, ≈ write-to-socket
+/// time for the buffered body, including connect/TLS on a pool miss).
+///
+/// An explicit `content-length` keeps identity framing identical to the previous
+/// known-length body — without it an unknown-length stream would switch the
+/// request to chunked transfer-encoding. Empty bodies are forwarded as before.
+fn build_timed_forward_body(
+    builder: reqwest::RequestBuilder,
+    body: Vec<u8>,
+    timings: &Arc<ExchangeTimings>,
+) -> reqwest::RequestBuilder {
+    if body.is_empty() {
+        return builder.body(Vec::<u8>::new());
+    }
+    let len = body.len();
+    let body_timings = Arc::clone(timings);
+    let stream = async_stream::stream! {
+        body_timings.mark_upload_done();
+        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(body));
+    };
+    builder
+        .header("content-length", len.to_string())
+        .body(reqwest::Body::wrap_stream(stream))
 }
 
 /// Appends the normalized path (and query) to the target base path.
@@ -153,11 +195,14 @@ fn build_target_url(
 
 /// Pipes the upstream response (status, headers, raw byte stream) back to the client.
 ///
-/// With logging active, the byte stream is teed: chunks pass through unchanged while
-/// being accumulated, and the exchange is persisted once the stream ends.
+/// The byte stream always relays through the capture task: with logging active the
+/// chunks are additionally accumulated and the exchange persisted once the stream
+/// ends; without logging the task only records stream-boundary timings and emits the
+/// exchange summary.
 async fn pipe_upstream_response(
     upstream: reqwest::Response,
     logging: Option<LoggingContext>,
+    timings: Arc<ExchangeTimings>,
 ) -> Response {
     let status = upstream.status();
     let headers = upstream.headers().clone();
@@ -170,19 +215,14 @@ async fn pipe_upstream_response(
         }
     }
     let stream = upstream.bytes_stream();
-    let body = match logging {
-        Some(ctx) => {
-            // JSON responses (non-streaming) get `choices[0].message` extracted as the
-            // assembled message; anything else is treated as a streaming SSE body.
-            let response_is_json = headers
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.to_ascii_lowercase().contains("application/json"))
-                .unwrap_or(false);
-            capture_body(stream, ctx, status.as_u16(), response_is_json)
-        }
-        None => Body::from_stream(stream),
-    };
+    // JSON responses (non-streaming) get `choices[0].message` extracted as the
+    // assembled message; anything else is treated as a streaming SSE body.
+    let response_is_json = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    let body = capture_body(stream, logging, status.as_u16(), response_is_json, timings);
     builder.body(body).unwrap_or_else(|err| {
         (
             StatusCode::BAD_GATEWAY,
