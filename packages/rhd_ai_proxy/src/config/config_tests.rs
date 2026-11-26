@@ -211,6 +211,41 @@ proxy:
     }
 
     #[test]
+    fn retry_continue_on_retry_defaults_to_true() {
+        let config = Config::from_yaml(
+            r#"
+proxy:
+  port: 1
+  target:
+    path: http://localhost:9000/v1
+  retry:
+    responseTimeoutSecs: 60
+"#,
+        )
+        .unwrap();
+        let retry = config.proxy.retry.expect("retry should parse");
+        assert!(retry.continue_on_retry);
+    }
+
+    #[test]
+    fn retry_continue_on_retry_can_be_disabled() {
+        let config = Config::from_yaml(
+            r#"
+proxy:
+  port: 1
+  target:
+    path: http://localhost:9000/v1
+  retry:
+    responseTimeoutSecs: 60
+    continueOnRetry: false
+"#,
+        )
+        .unwrap();
+        let retry = config.proxy.retry.expect("retry should parse");
+        assert!(!retry.continue_on_retry);
+    }
+
+    #[test]
     fn retry_defaults_to_none() {
         let config = Config::from_yaml(
             r#"

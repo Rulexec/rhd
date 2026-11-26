@@ -49,6 +49,10 @@ proxy:
   retry:
     responseTimeoutSecs: 120
     maxAttempts: 3
+    # Append a "Continue" user message to timeout-retry bodies so each retry
+    # is byte-distinct (identical resends were observed to stall again).
+    # Default true; false restores byte-identical resends.
+    continueOnRetry: true
   # Optional: record every completions chat into a SQLite database.
   logging:
     path: ./proxy-logs
@@ -59,7 +63,8 @@ proxy:
 - `target.apiKey` is optional. When set, it overrides any client-supplied `Authorization` header.
 - `models` is optional; model keys are matched exactly against the request body's `model` field.
 - `retry` is optional and disabled when omitted. `responseTimeoutSecs` must be ≥ 1;
-  `maxAttempts` (total attempts, `1` = no retry) defaults to `3`.
+  `maxAttempts` (total attempts, `1` = no retry) defaults to `3`; `continueOnRetry` defaults
+  to `true` (see [Upstream timeout & retry](#upstream-timeout--retry)).
 - `logging.path` is a folder for the database file (`chats.sqlite3`); relative paths are resolved
   against the config file location. The folder is created when missing. Omit the section to
   disable logging entirely.
@@ -105,11 +110,27 @@ Semantics:
   attempts failing with transport errors → `502 Bad Gateway` (same as an unreachable upstream,
   plus the attempt count).
 - Retries are immediate (no backoff). Each aborted attempt drops its upstream connection.
+- Timeout retries carry a **"Continue" nudge** (`continueOnRetry`, default `true`): the resent
+  body gets a trailing `{"role": "user", "content": "Continue"}` user message — `"Continue"` on
+  the first retry, one extra trailing space per attempt beyond that — so every retry is
+  byte-distinct (byte-identical resends were observed to stall again, consistent with
+  hash-keyed routing or prompt caching upstream). The nudge is always derived from the
+  original body (never stacked) and is skipped when the last message carries unanswered
+  `tool_calls` (strict providers reject a user message there) or the body has no non-empty
+  `messages` array (e.g. legacy `/completions` `prompt` bodies). Set `continueOnRetry: false`
+  to restore byte-identical resends. Transport-error retries always resend verbatim — the
+  provider never saw the body, so there is nothing to unstuck.
 - Retries are invisible in the logging database: one request row per client request, with the
-  final outcome (a timeout-exhausted exchange records the timeout in `error`). The per-retry
-  `warn` lines and the `attempts` field in the exchange timing summary are visible via `tracing`.
-- `provider_ttfb_ms` in the timing summary spans all attempts for a retried exchange — the
-  client-perceived time-to-first-byte.
+  final outcome (a timeout-exhausted exchange records the timeout in `error`) — and the nudge
+  is never recorded either: `raw.request_body`, `messages`, and `prefix_hashes` always reflect
+  the original client request. The per-retry `warn` lines and the `attempts` field in the
+  exchange timing summary are visible via `tracing`.
+- In the timing summary, `provider_ttfb_ms` measures the attempt that produced the response:
+  from the request being fully uploaded (`upload_done`) to the first response byte — the pure
+  "provider has my request, when does it answer?" number (connect/TLS/upload live in
+  `upstream_upload_ms`). Time burned on aborted attempts accumulates in `retry_wasted_ms`, so
+  the client-perceived wait ≈ pre-send phases + `retry_wasted_ms` + `upstream_upload_ms` +
+  `provider_ttfb_ms`.
 
 ## Usage
 
@@ -264,6 +285,8 @@ Per request (via `tracing`, level controlled by `RUST_LOG`, default `info`):
   (`debug`-level `no extraBody override applied` otherwise).
 - `upstream response timeout, retrying` / `upstream request failed, retrying` (warn) — per
   aborted retry attempt, when `proxy.retry` is configured.
+- `appended continue nudge to retry attempt` (debug) — when a timeout-retry body was modified
+  with the "Continue" nudge (message content is never logged).
 - `upstream responded` — upstream status code, `ttfb_ms`, and attempt count;
   `upstream exchange failed` (error) on terminal timeout/transport failure.
 - `chat logging enabled` — database path, when `proxy.logging` is configured.
@@ -276,9 +299,11 @@ cargo test -p rhd_ai_proxy
 
 Integration tests run the proxy against local echo/SSE upstreams and cover path mapping, `Host`
 rewrite, `extraBody` injection, header passthrough, query preservation, incremental SSE streaming,
-error passthrough, `502` on unreachable upstream, and the timeout/retry mechanism (transparent
-retry with byte-identical resends, `504` on exhaustion, transport-error retries, completions-only
-gating, and the disabled-by-default wait-forever behavior). Logging integration tests
+error passthrough, `502` on unreachable upstream, and the timeout/retry mechanism (timeout
+retries carrying the Continue nudge with per-attempt suffixes, the `tool_calls`/prompt-body
+guards, opt-out byte-identical resends via `continueOnRetry: false`, nudges never appearing in
+the logging database, `504` on exhaustion, transport-error retries, completions-only gating,
+and the disabled-by-default wait-forever behavior). Logging integration tests
 (`tests/logging_tests.rs`) cover chat classification (continuations, retries, sub-chat subsets
 branching into separate chats, edited-history forks), raw + assembled storage for streaming and
 non-streaming responses, tool-call and tool-result persistence to `messages`, upstream failure

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -394,6 +395,7 @@ async fn records_timeout_exhaustion_failure() {
         Some(Retry {
             response_timeout_secs: 1,
             max_attempts: 2,
+            continue_on_retry: true,
         }),
         dir.clone(),
     )
@@ -421,6 +423,129 @@ async fn records_timeout_exhaustion_failure() {
     assert!(
         error.contains("2 attempts"),
         "error should mention attempt count: {error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continue_nudge_never_logged() {
+    // Timeout retry with the default continueOnRetry: the retry body sent
+    // upstream carries the "Continue" nudge, but the logging database must
+    // record only what the client sent — and a follow-up continuation must
+    // still classify into the same chat.
+    #[derive(Clone)]
+    struct HangOnceUpstream {
+        seen: Arc<AtomicU32>,
+        received: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    async fn hang_once_handler(
+        State(upstream): State<HangOnceUpstream>,
+        request: Request,
+    ) -> Response {
+        let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        upstream.received.lock().await.push(body.to_vec());
+        let seen = upstream.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        if seen == 1 {
+            std::future::pending::<()>().await;
+            unreachable!("first upstream request never responds");
+        }
+        chat_completion_response()
+    }
+
+    let upstream = HangOnceUpstream {
+        seen: Arc::new(AtomicU32::new(0)),
+        received: Arc::new(Mutex::new(Vec::new())),
+    };
+    let addr = spawn_upstream(
+        Router::new().fallback(hang_once_handler).with_state(upstream.clone()),
+    )
+    .await;
+    let dir = temp_logging_dir("continue_nudge");
+    let (port, db_path) = spawn_proxy_with_retry(
+        target_base(addr),
+        HashMap::new(),
+        Some(Retry {
+            response_timeout_secs: 1,
+            max_attempts: 3,
+            continue_on_retry: true,
+        }),
+        dir.clone(),
+    )
+    .await;
+
+    let history = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
+    let original = serde_json::to_vec(&history).unwrap();
+    let response = post_json(port, "/v1/chat/completions", &original).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    // The retry sent upstream really carries the nudge...
+    let received = upstream.received.lock().await.clone();
+    assert_eq!(received.len(), 2, "attempt 1 hung, attempt 2 answered");
+    let retried: Value = serde_json::from_slice(&received[1]).unwrap();
+    assert_eq!(
+        retried["messages"].as_array().unwrap().last().unwrap(),
+        &json!({"role": "user", "content": "Continue"})
+    );
+
+    // ...but the log row stores exactly what the client sent.
+    let conn = wait_for(&db_path, |conn| {
+        scalar_i64(conn, "SELECT COUNT(*) FROM requests WHERE status IS NOT NULL") == 1
+    })
+    .await;
+    let stored: Vec<u8> = conn
+        .query_row("SELECT request_body FROM raw", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, original);
+
+    // Messages: the original history plus the assembled response — no Continue row.
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT seq, role, source FROM messages ORDER BY seq")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (0, "user".to_string(), "history".to_string()),
+            (1, "assistant".to_string(), "response".to_string()),
+        ]
+    );
+
+    // A follow-up continuation still joins the same chat (frontier intact).
+    let continuation = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello from model"},
+            {"role": "user", "content": "again"}
+        ]
+    });
+    let response = post_json(
+        port,
+        "/v1/chat/completions",
+        &serde_json::to_vec(&continuation).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let conn = wait_for(&db_path, |conn| {
+        scalar_i64(conn, "SELECT COUNT(*) FROM requests WHERE status IS NOT NULL") == 2
+    })
+    .await;
+    assert_eq!(
+        scalar_i64(&conn, "SELECT COUNT(*) FROM chats"),
+        1,
+        "continuation must join the original chat, not fork a new one"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

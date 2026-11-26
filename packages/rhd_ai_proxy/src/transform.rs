@@ -1,4 +1,5 @@
-//! Request body transformation: per-model `extraBody` injection.
+//! Request body transformation: per-model `extraBody` injection and the
+//! timeout-retry "Continue" nudge.
 
 use std::collections::HashMap;
 
@@ -78,6 +79,44 @@ pub fn inject_extra_body(
         },
         Err(_) => unchanged(body),
     }
+}
+
+/// Appends the timeout-retry "Continue" nudge to a completions request body:
+/// a trailing `{"role": "user", "content": "Continue"}` message whose content
+/// gains one extra space per attempt beyond the first retry (attempt 2 →
+/// `Continue`, attempt 3 → `Continue ` with one trailing space, ...), making
+/// every retry body byte-distinct while staying semantically near-noop for
+/// the model. Always derived from the given body — never stacked.
+///
+/// Returns the original bytes unchanged whenever the nudge does not apply:
+/// `attempt < 2`, the body is not a JSON object with a non-empty `messages`
+/// array (covers legacy `/completions` `prompt` bodies), the last message
+/// carries a non-empty `tool_calls` array (strict providers reject a user
+/// message after unanswered tool calls), or re-serialization fails.
+pub fn append_continue_message(body: &[u8], attempt: u32) -> Vec<u8> {
+    if attempt < 2 {
+        return body.to_vec();
+    }
+    let Ok(Value::Object(mut parsed)) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(messages) = parsed.get_mut("messages").and_then(Value::as_array_mut) else {
+        return body.to_vec();
+    };
+    if messages.is_empty() {
+        return body.to_vec();
+    }
+    let pending_tool_calls = messages
+        .last()
+        .and_then(|last| last.get("tool_calls"))
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if pending_tool_calls {
+        return body.to_vec();
+    }
+    let content = format!("Continue{}", " ".repeat(attempt as usize - 2));
+    messages.push(serde_json::json!({"role": "user", "content": content}));
+    serde_json::to_vec(&Value::Object(parsed)).unwrap_or_else(|_| body.to_vec())
 }
 
 #[cfg(test)]
@@ -191,5 +230,117 @@ mod tests {
         let outcome = inject_extra_body("/chat/completions", &original, &HashMap::new());
         assert_eq!(outcome.body, original);
         assert_eq!(outcome.injected_model, None);
+    }
+
+    // ─── append_continue_message ───
+
+    fn chat_body() -> Vec<u8> {
+        json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "temperature": 0.7,
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hello"}
+            ]
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn parse(value: &[u8]) -> Value {
+        serde_json::from_slice(value).unwrap()
+    }
+
+    #[test]
+    fn first_retry_appends_plain_continue() {
+        let nudged = parse(&append_continue_message(&chat_body(), 2));
+        assert_eq!(
+            nudged["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role": "user", "content": "Continue"})
+        );
+    }
+
+    #[test]
+    fn later_retries_gain_one_space_per_attempt() {
+        let nudged = parse(&append_continue_message(&chat_body(), 3));
+        assert_eq!(nudged["messages"][2]["content"], "Continue ");
+        let nudged = parse(&append_continue_message(&chat_body(), 4));
+        assert_eq!(nudged["messages"][2]["content"], "Continue  ");
+    }
+
+    #[test]
+    fn nudge_appends_exactly_one_message_and_preserves_other_fields() {
+        let original = parse(&chat_body());
+        let nudged = parse(&append_continue_message(&chat_body(), 3));
+        let original_messages = original["messages"].as_array().unwrap();
+        let nudged_messages = nudged["messages"].as_array().unwrap();
+        assert_eq!(nudged_messages.len(), original_messages.len() + 1);
+        assert_eq!(&nudged_messages[..original_messages.len()], original_messages);
+        assert_eq!(nudged["model"], original["model"]);
+        assert_eq!(nudged["stream"], original["stream"]);
+        assert_eq!(nudged["temperature"], original["temperature"]);
+    }
+
+    #[test]
+    fn original_attempt_is_never_nudged() {
+        let original = chat_body();
+        assert_eq!(append_continue_message(&original, 1), original);
+    }
+
+    #[test]
+    fn tool_calls_tail_skips_nudge() {
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "f", "arguments": "{}"}}
+                ]}
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(append_continue_message(&body, 2), body);
+    }
+
+    #[test]
+    fn empty_tool_calls_tail_is_nudged() {
+        let nudged = parse(&append_continue_message(
+            &json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "done", "tool_calls": []}
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+            2,
+        ));
+        assert_eq!(nudged["messages"][2]["content"], "Continue");
+    }
+
+    #[test]
+    fn prompt_body_without_messages_is_unchanged() {
+        let body = json!({"model": "gpt-4o", "prompt": "Hello"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(append_continue_message(&body, 2), body);
+    }
+
+    #[test]
+    fn nudge_noop_cases_return_original_bytes() {
+        let cases: Vec<Vec<u8>> = vec![
+            b"not json".to_vec(),
+            b"[1,2,3]".to_vec(),
+            json!({"model": "gpt-4o"}).to_string().into_bytes(),
+            json!({"model": "gpt-4o", "messages": []}).to_string().into_bytes(),
+            json!({"model": "gpt-4o", "messages": "hi"}).to_string().into_bytes(),
+        ];
+        for body in cases {
+            assert_eq!(append_continue_message(&body, 2), body);
+        }
     }
 }

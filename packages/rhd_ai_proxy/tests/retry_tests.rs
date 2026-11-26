@@ -157,9 +157,18 @@ async fn spawn_proxy_with_retry(
 }
 
 fn retry_config(response_timeout_secs: u64, max_attempts: u32) -> Option<Retry> {
+    retry_config_with(response_timeout_secs, max_attempts, true)
+}
+
+fn retry_config_with(
+    response_timeout_secs: u64,
+    max_attempts: u32,
+    continue_on_retry: bool,
+) -> Option<Retry> {
     Some(Retry {
         response_timeout_secs,
         max_attempts,
+        continue_on_retry,
     })
 }
 
@@ -168,7 +177,8 @@ fn retry_config(response_timeout_secs: u64, max_attempts: u32) -> Option<Retry> 
 #[tokio::test]
 async fn retries_on_timeout_and_succeeds_transparently() {
     // First upstream request hangs, second succeeds: the client must get one
-    // clean response and never observe the aborted attempt.
+    // clean response and never observe the aborted attempt. With the default
+    // continueOnRetry, the retry body carries a trailing "Continue" nudge.
     let upstream = HangingUpstream::new(1, false);
     let addr =
         spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
@@ -188,12 +198,155 @@ async fn retries_on_timeout_and_succeeds_transparently() {
 
     let requests = upstream.received_requests().await;
     assert_eq!(requests.len(), 2, "attempt 1 hung, attempt 2 should succeed");
+    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let first_messages = first["messages"].as_array().unwrap();
+    let second_messages = second["messages"].as_array().unwrap();
+    assert_eq!(second_messages.len(), first_messages.len() + 1);
     assert_eq!(
-        requests[0].body, requests[1].body,
-        "retry must resend a byte-identical body"
+        second_messages.last().unwrap(),
+        &json!({"role": "user", "content": "Continue"}),
+        "retry must carry exactly one Continue nudge"
     );
+    assert_eq!(&second_messages[..first_messages.len()], first_messages);
+    // Everything outside `messages` is untouched.
+    let mut first_rest = first.as_object().unwrap().clone();
+    let mut second_rest = second.as_object().unwrap().clone();
+    first_rest.remove("messages");
+    second_rest.remove("messages");
+    assert_eq!(first_rest, second_rest);
     assert_eq!(requests[0].path, "/raw/openrouter/v1/chat/completions");
     assert_eq!(requests[0].header("content-type"), Some("application/json"));
+}
+
+#[tokio::test]
+async fn continue_on_retry_false_resends_byte_identical() {
+    // Opt-out restores the pre-nudge behavior: byte-identical resends.
+    let upstream = HangingUpstream::new(1, false);
+    let addr =
+        spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
+    let proxy_port = spawn_proxy_with_retry(
+        target_base(addr),
+        HashMap::new(),
+        retry_config_with(1, 3, false),
+    )
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{proxy_port}/v1/chat/completions"
+        ))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = upstream.received_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].body, requests[1].body,
+        "continueOnRetry: false must resend a byte-identical body"
+    );
+}
+
+#[tokio::test]
+async fn retry_attempts_get_distinct_continue_suffixes() {
+    // Two hung attempts: retry 2 nudges with "Continue", retry 3 with
+    // "Continue " (one trailing space) — each attempt byte-distinct, never
+    // stacked (always derived from the original body).
+    let upstream = HangingUpstream::new(2, false);
+    let addr =
+        spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
+    let proxy_port =
+        spawn_proxy_with_retry(target_base(addr), HashMap::new(), retry_config(1, 3)).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{proxy_port}/v1/chat/completions"
+        ))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = upstream.received_requests().await;
+    assert_eq!(requests.len(), 3, "attempts 1-2 hung, attempt 3 succeeds");
+    let original: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let original_messages = original["messages"].as_array().unwrap();
+    for (index, expected_content) in [(1usize, "Continue"), (2, "Continue ")] {
+        let attempt: Value = serde_json::from_slice(&requests[index].body).unwrap();
+        let messages = attempt["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), original_messages.len() + 1,
+            "attempt {} must carry exactly one nudge, not stacked", index + 1);
+        assert_eq!(messages.last().unwrap()["content"], expected_content);
+        assert_eq!(&messages[..original_messages.len()], original_messages);
+    }
+}
+
+#[tokio::test]
+async fn continue_nudge_skipped_for_tool_calls_tail() {
+    // A user message after unanswered tool_calls is rejected by strict
+    // providers: the nudge must be skipped and the body resent verbatim.
+    let upstream = HangingUpstream::new(1, false);
+    let addr =
+        spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
+    let proxy_port =
+        spawn_proxy_with_retry(target_base(addr), HashMap::new(), retry_config(1, 3)).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{proxy_port}/v1/chat/completions"
+        ))
+        .json(&json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "f", "arguments": "{}"}}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = upstream.received_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].body, requests[1].body,
+        "tool_calls tail must resend verbatim"
+    );
+}
+
+#[tokio::test]
+async fn continue_nudge_skipped_for_prompt_bodies() {
+    // Legacy /completions bodies have no `messages` array: retries stay
+    // byte-identical there.
+    let upstream = HangingUpstream::new(1, false);
+    let addr =
+        spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
+    let proxy_port =
+        spawn_proxy_with_retry(target_base(addr), HashMap::new(), retry_config(1, 3)).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{proxy_port}/v1/completions"))
+        .json(&json!({"model": "gpt-4o", "prompt": "Hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = upstream.received_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/raw/openrouter/v1/completions");
+    assert_eq!(
+        requests[0].body, requests[1].body,
+        "prompt-based completions bodies must resend verbatim"
+    );
 }
 
 #[tokio::test]
@@ -306,7 +459,8 @@ async fn retry_disabled_waits_forever() {
 #[tokio::test]
 async fn sse_streams_normally_after_retry() {
     // First attempt hangs; the successful attempt streams SSE — the retried
-    // exchange must still stream incrementally to the client.
+    // exchange must still stream incrementally to the client (with the
+    // default continueOnRetry nudge on the retried body).
     let upstream = HangingUpstream::new(1, true);
     let addr =
         spawn_upstream(Router::new().fallback(hanging_handler).with_state(upstream.clone())).await;
@@ -317,7 +471,7 @@ async fn sse_streams_normally_after_retry() {
         .post(format!(
             "http://127.0.0.1:{proxy_port}/v1/chat/completions"
         ))
-        .json(&json!({"model": "gpt-4o", "messages": [], "stream": true}))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -343,5 +497,10 @@ async fn sse_streams_normally_after_retry() {
 
     let requests = upstream.received_requests().await;
     assert_eq!(requests.len(), 2, "attempt 1 hung, attempt 2 should stream");
-    assert_eq!(requests[0].body, requests[1].body);
+    let retried: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        retried["messages"].as_array().unwrap().last().unwrap(),
+        &json!({"role": "user", "content": "Continue"}),
+        "the streamed retry must carry the Continue nudge"
+    );
 }

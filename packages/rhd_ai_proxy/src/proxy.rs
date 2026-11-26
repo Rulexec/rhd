@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method};
@@ -15,7 +15,9 @@ use reqwest::Url;
 use crate::config::{ConfigError, ModelConfig, Proxy as ProxyConfig};
 use crate::logging::{capture_body, fail_logging, start_logging, LoggingContext, LoggingDb};
 use crate::timing::ExchangeTimings;
-use crate::transform::{inject_extra_body, is_completions_path, normalize_path};
+use crate::transform::{
+    append_continue_message, inject_extra_body, is_completions_path, normalize_path,
+};
 
 const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
 
@@ -38,6 +40,9 @@ pub struct ProxyState {
 struct RetryPolicy {
     response_timeout: Duration,
     max_attempts: u32,
+    /// Append a "Continue" user message to timeout-retry bodies (see
+    /// [`append_continue_message`]).
+    continue_on_retry: bool,
 }
 
 impl ProxyState {
@@ -49,6 +54,7 @@ impl ProxyState {
         let retry = config.retry.as_ref().map(|retry| RetryPolicy {
             response_timeout: Duration::from_secs(retry.response_timeout_secs),
             max_attempts: retry.max_attempts,
+            continue_on_retry: retry.continue_on_retry,
         });
         Ok(Self {
             client: reqwest::Client::new(),
@@ -199,8 +205,11 @@ enum UpstreamFailure {
 /// future (reqwest closes the in-flight connection — mid-response connections
 /// never return to the pool). Response-header timeouts and transport errors
 /// are retried; any received HTTP response (including 4xx/5xx) is returned
-/// as-is. `policy = None` performs a single attempt with no timeout — wire
-/// behavior identical to the pre-retry proxy.
+/// as-is. With `continue_on_retry`, timeout retries append a "Continue" user
+/// message to the body (byte-distinct per attempt, never logged); transport
+/// retries resend verbatim — the provider never saw the body. `policy = None`
+/// performs a single attempt with no timeout — wire behavior identical to the
+/// pre-retry proxy.
 async fn send_upstream(
     state: &ProxyState,
     method: Method,
@@ -210,11 +219,19 @@ async fn send_upstream(
     policy: Option<&RetryPolicy>,
     timings: &Arc<ExchangeTimings>,
 ) -> Result<reqwest::Response, UpstreamFailure> {
-    let (response_timeout, max_attempts) = match policy {
-        Some(policy) => (Some(policy.response_timeout), policy.max_attempts),
-        None => (None, 1),
+    let (response_timeout, max_attempts, continue_on_retry) = match policy {
+        Some(policy) => (
+            Some(policy.response_timeout),
+            policy.max_attempts,
+            policy.continue_on_retry,
+        ),
+        None => (None, 1, false),
     };
     let mut attempt: u32 = 0;
+    // Why the previous attempt was aborted; only timeout retries get the
+    // "Continue" nudge (a transport error means the provider never saw the
+    // body, so there is nothing to cache-bust).
+    let mut last_attempt_timed_out = false;
     loop {
         attempt += 1;
         let mut builder = state.client.request(method.clone(), target_url.clone());
@@ -224,15 +241,27 @@ async fn send_upstream(
         if let Some(token) = &state.api_key {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
-        builder = build_timed_forward_body(builder, body.to_vec(), timings);
+        let attempt_body = if continue_on_retry && last_attempt_timed_out {
+            let nudged = append_continue_message(body, attempt);
+            if nudged.as_slice() != body {
+                tracing::debug!(attempt, "appended continue nudge to retry attempt");
+            }
+            nudged
+        } else {
+            body.to_vec()
+        };
+        builder = build_timed_forward_body(builder, attempt_body, timings);
 
         timings.mark_send_started();
+        let attempt_started = Instant::now();
         let outcome = match response_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, builder.send()).await {
                 Ok(outcome) => outcome,
                 Err(_elapsed) => {
+                    timings.add_retry_wasted(attempt_started.elapsed());
                     if attempt < max_attempts {
                         tracing::warn!(attempt, max_attempts, "upstream response timeout, retrying");
+                        last_attempt_timed_out = true;
                         continue;
                     }
                     timings.set_attempts(attempt);
@@ -247,8 +276,10 @@ async fn send_upstream(
                 return Ok(response);
             }
             Err(err) => {
+                timings.add_retry_wasted(attempt_started.elapsed());
                 if attempt < max_attempts {
                     tracing::warn!(attempt, max_attempts, %err, "upstream request failed, retrying");
+                    last_attempt_timed_out = false;
                     continue;
                 }
                 timings.set_attempts(attempt);

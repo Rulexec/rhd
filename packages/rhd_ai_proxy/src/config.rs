@@ -42,10 +42,20 @@ pub struct Retry {
     /// a timeout ends the request with `504` and no retry.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// Append a "Continue" user message to timeout-retry bodies, making each
+    /// retry byte-distinct (suspected upstream stalls on identical resends).
+    /// Transport-error retries always resend verbatim. Defaults to `true`;
+    /// set `false` to restore byte-identical resends.
+    #[serde(default = "default_continue_on_retry")]
+    pub continue_on_retry: bool,
 }
 
 fn default_max_attempts() -> u32 {
     3
+}
+
+fn default_continue_on_retry() -> bool {
+    true
 }
 
 /// Chat logging configuration (`proxy.logging`).
