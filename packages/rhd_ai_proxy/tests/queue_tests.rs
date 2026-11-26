@@ -151,6 +151,7 @@ async fn spawn_proxy(
             requests,
             per_seconds,
         }),
+        decisions: None,
     };
     let state = Arc::new(ProxyState::new(&config).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

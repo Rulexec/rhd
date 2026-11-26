@@ -17,7 +17,7 @@ rhd/
 │   ├── frontend/     # Frontend-specific documentation
 ├── packages/
 │   ├── rhd_ai_client/      # AI client wrapper
-│   ├── rhd_ai_proxy/       # OpenAI-compatible request proxy
+│   ├── rhd_ai_proxy/       # OpenAI-compatible request proxy + optional Decisions endpoint
 │   ├── rhd_mock_ai_provider/ # Mock AI provider for testing
 │   ├── rhd_db/             # SQLite database layer
 │   ├── rhd_mcp_client/     # MCP protocol client for tool usage
@@ -79,7 +79,8 @@ Detailed documentation is split into topic-specific files. Read the relevant fil
 | File | When to read |
 |------|-------------|
 | [architecture.md](architecture.md) | When working on crate structure, core component APIs, or understanding how crates relate to each other |
-| [configuration.md](configuration.md) | When working on component configs (server args, plugin YAML, credentials, `rhd start` children) |
+| [configuration.md](configuration.md) | When working on component configs (server args, plugin YAML, credentials, `rhd start` children) or on the AI proxy: retry, rate limit, the Decisions endpoint |
+| [jev-models.md](jev-models.md) | When sending requests to Jev-like (System One decision) models or reading their answers: Decisions and System One request formats, the four question types and their answer shapes, refusals, usage, and what the proxy changes |
 | [protocols.md](protocols.md) | When working on the chat WebSocket protocol: request/response envelopes, methods, events, subscriptions |
 | [development.md](development.md) | When planning features, running tests, committing code, or needing to understand project conventions and error handling |
 | [file-structure.md](file-structure.md) | When you need to find which file contains specific functionality or understand the project layout |

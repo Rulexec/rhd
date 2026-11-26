@@ -34,6 +34,30 @@ proxy:
   # rateLimit:
   #   requests: 10
   #   perSeconds: 1
+  # Optional: a POST endpoint for Decisions-shaped requests (model, state and
+  # questions in; one JSON document with answers out), served by a prioritized
+  # list of providers. See "Decisions endpoint" in README.md.
+  # decisions:
+  #   # Client-facing routes; other methods there get a 405.
+  #   paths: [/decisions]
+  #   # Model alias that tries every provider in list order; the first valid
+  #   # answer wins. A model listed by a provider goes to that provider only.
+  #   anyModel: any
+  #   # Seconds to wait for a provider's response headers, and again for its body.
+  #   responseTimeoutSecs: 10
+  #   providers:
+  #     - name: first
+  #       model: example/decisions-small
+  #       # "/..." replaces the path of target.path (same origin); an absolute
+  #       # http(s) URL is used as is.
+  #       path: /raw/example/decisions
+  #     - name: second
+  #       model: example/decisions-large
+  #       path: https://decisions.example.org/api/decisions
+  #       # Optional: overrides target.apiKey for this provider.
+  #       # apiKey: { env: EXAMPLE_DECISIONS_KEY }
+  #       # Optional: body key holding the payload, for a provider that wraps it.
+  #       # unwrap: response
   # Optional: record every completions chat into a SQLite database.
   # Path is a folder, resolved relative to this config file.
   logging:

@@ -187,3 +187,30 @@ fn set_attempts_first_write_wins() {
     assert_eq!(timings.attempts(), Some(2));
     timings.emit_summary();
 }
+
+#[test]
+fn overwrite_attempts_is_last_wins() {
+    // A decisions request sends once per provider. Each send loop calls
+    // set_attempts (first write wins), so the first loop's count would stick;
+    // the chain then overwrites it with the number of providers tried.
+    let (timings, _) = base();
+    timings.set_attempts(1);
+    timings.set_attempts(1);
+    assert_eq!(timings.attempts(), Some(1));
+    timings.overwrite_attempts(2);
+    assert_eq!(timings.attempts(), Some(2), "the chain's count replaces the loop's");
+    timings.set_attempts(1);
+    assert_eq!(timings.attempts(), Some(2), "a loop cannot undo the overwrite");
+    timings.overwrite_attempts(3);
+    assert_eq!(timings.attempts(), Some(3), "and a later overwrite wins too");
+    timings.emit_summary();
+}
+
+#[test]
+fn overwrite_attempts_records_zero_before_any_send() {
+    // A request rejected before a provider is tried reports zero attempts.
+    let (timings, _) = base();
+    timings.overwrite_attempts(0);
+    assert_eq!(timings.attempts(), Some(0));
+    timings.emit_summary();
+}

@@ -28,6 +28,8 @@ SQLite database for inspection and debugging.
       merged into the **top level** of the request body.
     - When `proxy.logging` is configured, completions requests are recorded into a SQLite
       database (see [Chat logging](#chat-logging)).
+    - When `proxy.decisions` is configured, `POST` on each of its paths is served by the Decisions
+      endpoint instead, with provider fallback (see [Decisions endpoint](#decisions-endpoint)).
 3. Pipes the upstream response (status, headers, raw byte stream) back to the client, so SSE
     streaming works with no buffering. Upstream connection failures produce `502 Bad Gateway`;
     with `proxy.retry` configured, completions requests that get no response headers in time are
@@ -71,6 +73,19 @@ proxy:
   # Optional: record every completions chat into a SQLite database.
   logging:
     path: ./proxy-logs
+  # Optional: a POST endpoint for Decisions-shaped requests, served by a
+  # prioritized list of providers with fallback.
+  decisions:
+    paths: [/decisions]
+    anyModel: any
+    responseTimeoutSecs: 10
+    providers:
+      - name: first
+        model: example/decisions-small
+        path: /raw/example/decisions
+      - name: second
+        model: example/decisions-large
+        path: https://decisions.example.org/api/decisions
 ```
 
 - Parsing is strict: unknown fields are rejected, and keys are camelCase (`extraBody`, `apiKey`).
@@ -86,6 +101,13 @@ proxy:
 - `logging.path` is a folder for the database file (`chats.sqlite3`); relative paths are resolved
   against the config file location. The folder is created when missing. Omit the section to
   disable logging entirely.
+- `decisions` is optional and disabled when omitted. `paths` (default `[/decisions]`) are the
+  client-facing `POST` routes, `anyModel` (default `any`) the alias for the whole provider chain,
+  `responseTimeoutSecs` (default `10`, ≥ 1) the bound of one attempt. `providers` needs at least
+  one entry with a unique `name` and `model`: a `path` starting with `/` replaces the path of
+  `target.path` (same origin), any other `path` must be an absolute http(s) URL; `apiKey` overrides
+  `target.apiKey` for that provider and `unwrap` names the body key of a wrapped payload
+  (see [Decisions endpoint](#decisions-endpoint)).
 
 See [`proxy.example.yaml`](proxy.example.yaml).
 
@@ -206,6 +228,53 @@ Queueing and backoff are invisible in the logging database (one request row per 
 with the final outcome); they show up in `tracing` and in the timing summary
 (`concurrency_wait_ms`, `rate_limit_wait_ms`; a `429` round trip plus its cooldown lands in
 `retry_wasted_ms`).
+
+## Decisions endpoint
+
+With `proxy.decisions` configured, the proxy also serves **Decisions**-shaped requests: the client
+sends `model`, `state` and typed `questions` and gets back one JSON document with typed `answers`
+and their probabilities — no `messages`, no streaming, nothing recorded in chat logging. `POST` on
+each `decisions.paths` entry (default `/decisions`) is routed there; other methods on those paths
+get `405`; everything else, `/v1/chat/completions` included, still goes through the catch-all. Only
+the top-level `model` is rewritten for the upstream — every other field (`session_id`, `user`,
+`assets`, …) is passed on as sent.
+
+| Request `model` | Providers tried, in order |
+|---|---|
+| `anyModel` (default `any`) | every provider in `decisions.providers` order; the first valid answer wins |
+| a model listed by a provider | that provider only — one attempt, no fallback |
+| anything else | `404` from the proxy, no upstream request; the message lists the known models |
+
+A **valid answer** is a `2xx` whose (unwrapped) body is a JSON object with an `answers` object.
+Each provider gets exactly one attempt — there is no retry on the same provider and no cooldown
+after a failure — and every attempt takes slots from the shared concurrency cap and rate limiter
+like any upstream send (`429` backoff included). When the chain is exhausted:
+
+| Last outcome of the chain | Response |
+|---|---|
+| the last upstream `4xx` seen, at any position | that `4xx` — it outranks a later `5xx` or timeout |
+| an upstream `5xx` | that status |
+| `2xx` without an `answers` object | `502` |
+| no response within `responseTimeoutSecs` | `504` |
+| transport error (unreachable, reset) | `502` |
+
+- **A fallback changes the answering model.** Providers score differently, so probabilities are not
+  comparable across fallbacks: pin a model when the numbers matter, and read `x-ai-proxy-provider`
+  when using `any`. A failing first provider costs every `any` request its failure latency, up to
+  the full timeout, until it recovers — visible as `decisions attempt failed` warnings.
+- **Response.** The answer is passed through as one JSON document (key order and number formatting
+  may differ from the upstream bytes); with `unwrap` set, the body key it names takes the body's
+  place first. A missing `id` is generated (`dec-…`) and a missing `provider` set to the provider's
+  `name`; `model`, `answers` and `usage` are never touched. `x-ai-proxy-provider` names the
+  provider that answered and `x-ai-proxy-attempts` counts the providers tried (`0` for a rejected
+  request).
+- **Errors** are `{"error": {"code": <status>, "message": <text>}}`. An upstream error body that
+  already has an `error` key is passed unchanged; any other body (plain text included) is wrapped
+  as `error.upstream` next to the status code and its canonical reason.
+- **Limits.** An attempt waits at most `responseTimeoutSecs` for the response headers and once more
+  for the body, so a request can take up to `2 × responseTimeoutSecs × providers` plus queueing; an
+  upstream body is capped at 8 MiB. Since the answer is parsed, a client's `accept-encoding` is not
+  forwarded: the provider is asked for an uncompressed body.
 
 ## Usage
 
@@ -370,8 +439,16 @@ Per request (via `tracing`, level controlled by `RUST_LOG`, default `info`):
   `upstream rate limited (429), retry budget exhausted; passing the response through` (warn).
 - `upstream responded` — upstream status code, `ttfb_ms`, and attempt count;
   `upstream exchange failed` (error) on terminal timeout/transport failure.
+- `decisions request` — model, mode (`any` or `specific`) and the provider chain;
+  `decisions request served` — the answering provider, attempts and `elapsed_ms`;
+  `decisions request failed` (warn) — provider, status, attempts and `elapsed_ms` of a request no
+  provider answered; `decisions request rejected` (warn) — status and reason of a `400`/`404`
+  before any attempt. Bodies are never logged.
+- `decisions attempt failed` (warn) — provider, outcome (`http <status>`, `invalid`, `timeout`,
+  `transport`) and the attempt's own `elapsed_ms`.
 - `chat logging enabled` — database path, when `proxy.logging` is configured.
-- `rate limit enabled` / `concurrency limit enabled` — the configured limits at startup.
+- `rate limit enabled` / `concurrency limit enabled` — the configured limits at startup;
+  `decisions endpoint enabled` — its routes and provider count, when `proxy.decisions` is configured.
 
 ## Development
 
@@ -396,4 +473,9 @@ until a streaming response ends, nothing queued without limits). Backoff tests
 (`tests/logging_tests.rs`) cover chat classification (continuations, retries, sub-chat subsets
 branching into separate chats, edited-history forks), raw + assembled storage for streaming and
 non-streaming responses, tool-call and tool-result persistence to `messages`, upstream failure
-capture, pre-injection request bodies, and the schema-version guard.
+capture, pre-injection request bodies, and the schema-version guard. Decisions tests
+(`tests/decisions_tests.rs`, `tests/decisions_contract_tests.rs`) cover the provider chain (`any`
+falling back on `4xx`, `5xx`, a timeout, an unreachable provider and a `2xx` without `answers`; the
+remembered `4xx`; `502`/`504` once every provider failed; a specific model never falling back) and
+the client contract (request validation, envelope unwrapping, per-provider keys, origin-relative
+paths, several configured routes with `405`, and completions still going through the catch-all).

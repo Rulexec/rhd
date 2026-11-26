@@ -169,6 +169,14 @@ impl ExchangeTimings {
         slots.attempts.get_or_insert(attempts);
     }
 
+    /// Overwrites the attempt count (last-wins). Used once a request that ran
+    /// several upstream send loops finishes — the decisions chain sends once
+    /// per provider — so the summary reports the attempts of the whole request
+    /// rather than those of the first loop.
+    pub fn overwrite_attempts(&self, attempts: u32) {
+        self.slots.lock().unwrap().attempts = Some(attempts);
+    }
+
     /// Number of upstream attempts recorded for this exchange.
     pub fn attempts(&self) -> Option<u32> {
         self.slots.lock().unwrap().attempts

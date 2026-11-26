@@ -12,7 +12,10 @@ use rhd_ai_proxy::proxy::{build_router, ProxyState};
 
 #[derive(Parser)]
 #[command(name = "rhd_ai_proxy")]
-#[command(about = "OpenAI-compatible proxy that injects per-model extraBody and pipes streaming responses")]
+#[command(
+    about = "OpenAI-compatible proxy that injects per-model extraBody, pipes streaming responses \
+             and optionally serves a Decisions endpoint"
+)]
 struct Args {
     /// Path to the proxy YAML config
     #[arg(long)]
@@ -46,6 +49,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if let Some(max_concurrent_requests) = config.proxy.max_concurrent_requests {
         tracing::info!(max_concurrent_requests, "concurrency limit enabled");
+    }
+    if let Some(decisions) = &config.proxy.decisions {
+        tracing::info!(
+            paths = ?decisions.paths,
+            providers = decisions.providers.len(),
+            "decisions endpoint enabled"
+        );
     }
     let app = build_router(state);
 

@@ -10,15 +10,15 @@
 
 - All crates prefixed with `rhd_`
 - Shared dependencies managed in workspace root `Cargo.toml`
-- Strict YAML parsing with `deny_unknown_fields` (chat server args, plugin configs)
+- Strict YAML parsing with `deny_unknown_fields` (chat server args, plugin configs, AI proxy config)
 - Field names use camelCase in YAML/JSON, snake_case in Rust structs (via `#[serde(rename_all = "camelCase")]`)
 
 ### File Size Limits
 
-**Keep files under 500 lines.** When a file approaches or exceeds this limit, split it into smaller, logical modules. This applies to all source files and test files.
+**Keep source and test files under 400 lines.** When a file approaches or exceeds this limit, split it into smaller, logical modules. This applies to all source files and test files. (Files under `memory/` have their own limit of 500 lines.)
 
 To check for large files:
-- `mise run check-large-files` — checks backend files
+- `mise run check-large-files` — lists every backend `.rs` file over 400 lines; it always exits 0, so read its output rather than the exit code
 - `mise run top-files-backend` — shows largest backend files
 
 When splitting, extract test modules first, then split by logical responsibility. See `.agents/skills/code-splitting/SKILL.md` for detailed patterns and examples.
@@ -129,3 +129,19 @@ tokio::spawn(async move { (callback)(data).await; });
 1. Starting new plugin work → Read `plugins/README.md` for development guidelines
 2. Implementing feature X in plugin Y → Update `plugins/plugin_y/README.md` to document feature X
 3. Changing plugin configuration → Update the plugin's README with new config options
+
+## AI Proxy Development
+
+### Pattern: Bound Every Read Made While a Concurrency Slot Is Held
+
+**Context:** Changing `rhd_ai_proxy` code that talks to the upstream inside `send_upstream` or in a caller of it — anything that runs while the attempt holds its slot from `proxy.maxConcurrentRequests`.
+**Rule:** The timeout has to cover the whole exchange, the response body included — never only `send()`. A code path that reads the upstream body into memory reads it under the same `responseTimeout` as the headers.
+**Why:** A concurrency slot is held through the attempt and through the response stream that follows it. Response headers are no guarantee that a body follows: an upstream that answers with headers and then stalls holds the slot for as long as the client waits, and a handful of such requests silently takes the whole cap from every client. The cost is a longer worst case — a decisions request can take `2 × responseTimeoutSecs × providers`.
+**Example:** `read_body` in `packages/rhd_ai_proxy/src/proxy/decisions/exchange.rs` — the attempt timeout plus an 8 MiB cap on the body.
+
+### Pattern: A Proxy That Parses a Body Owns Its Encoding Headers
+
+**Context:** Proxy code that reads an upstream body into memory and writes it back parsed, instead of streaming the original bytes — the Decisions endpoint.
+**Rule:** Drop `accept-encoding` from the request sent upstream. When upstream response headers are passed on next to a body the proxy re-serialized, drop `content-length`, `content-type` and `content-encoding`.
+**Why:** With the client's `accept-encoding` forwarded, the upstream may answer compressed and the body is no longer JSON. With the upstream's `content-length` or `content-encoding` passed on, the headers describe bytes that were replaced: the client waits for data that never comes, or tries to inflate plain JSON.
+**Example:** `upstream_request_headers` and `pass_on_headers` in `packages/rhd_ai_proxy/src/proxy/decisions/exchange.rs`.

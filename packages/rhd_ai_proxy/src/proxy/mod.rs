@@ -2,7 +2,10 @@
 //! streaming pass-through. Forwarding comes with optional upstream timeout +
 //! transparent retry, admission control (concurrency cap, rate limit) and a
 //! reactive `429` backoff; the upstream send loop itself lives in [`upstream`].
+//! The optional Decisions endpoint lives in [`decisions`].
 
+mod decisions;
+mod decisions_response;
 mod upstream;
 
 #[cfg(test)]
@@ -13,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use reqwest::Url;
@@ -25,6 +28,7 @@ use crate::rate_limit::RateLimiter;
 use crate::timing::ExchangeTimings;
 use crate::transform::{inject_extra_body, is_completions_path, normalize_path};
 
+use decisions::DecisionsState;
 use upstream::{send_upstream, UpstreamResponse};
 
 const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
@@ -46,6 +50,8 @@ pub struct ProxyState {
     /// In-flight cap, when `proxy.maxConcurrentRequests` is configured. A permit
     /// is held from an upstream send until its response stream ends.
     concurrency: Option<Arc<Semaphore>>,
+    /// Resolved `proxy.decisions` endpoint, when configured.
+    decisions: Option<DecisionsState>,
 }
 
 /// Resolved `proxy.retry` configuration in runtime form.
@@ -78,22 +84,41 @@ impl ProxyState {
         let concurrency = config
             .max_concurrent_requests
             .map(|max| Arc::new(Semaphore::new(max as usize)));
+        let target_base = config.target_url()?;
+        let api_key = config.api_key()?;
+        let decisions = match &config.decisions {
+            Some(decisions) => Some(DecisionsState::new(
+                decisions,
+                &target_base,
+                api_key.clone(),
+            )?),
+            None => None,
+        };
         Ok(Self {
             client: reqwest::Client::new(),
-            target_base: config.target_url()?,
+            target_base,
             models: config.models.clone(),
-            api_key: config.api_key()?,
+            api_key,
             retry,
             logging,
             rate_limit,
             concurrency,
+            decisions,
         })
     }
 }
 
-/// Router that forwards every method on every path through the proxy.
+/// Router that forwards every method on every path through the proxy, plus a
+/// `POST` route on each `decisions.paths` entry when that endpoint is
+/// configured (other methods there get axum's `405`).
 pub fn build_router(state: Arc<ProxyState>) -> Router {
-    Router::new().fallback(handle_proxy).with_state(state)
+    let mut router = Router::new();
+    if let Some(decisions) = &state.decisions {
+        for path in &decisions.paths {
+            router = router.route(path, axum::routing::post(decisions::handle_decisions));
+        }
+    }
+    router.fallback(handle_proxy).with_state(state)
 }
 
 async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
@@ -147,19 +172,8 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
     // Pre-collect forwardable headers once; the retry loop rebuilds a fresh
     // upstream request from them on every attempt (HeaderName/HeaderValue
-    // clones are cheap). When an API key is configured it is injected as
-    // `Authorization: Bearer <token>` per attempt, so drop any client-supplied
-    // `authorization` header to avoid sending both.
-    let has_api_key = state.api_key.is_some();
-    let mut forward_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
-    for (name, value) in &parts.headers {
-        if has_api_key && name.as_str() == "authorization" {
-            continue;
-        }
-        if is_forwardable_request_header(name) {
-            forward_headers.push((name.clone(), value.clone()));
-        }
-    }
+    // clones are cheap).
+    let forward_headers = forwardable_headers(&parts.headers, state.api_key.is_some());
 
     // Retry (timeout + attempts) applies to completions paths only; everything
     // else forwards exactly as before: one attempt, no timeout. Admission
@@ -172,6 +186,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
     match send_upstream(
         &state,
+        state.api_key.as_deref(),
         parts.method,
         target_url.clone(),
         &forward_headers,
@@ -308,6 +323,25 @@ fn is_forwardable_request_header(name: &HeaderName) -> bool {
         return false;
     }
     !is_hop_by_hop(name)
+}
+
+/// Client headers to forward upstream. When an API key is configured it is
+/// injected as `Authorization: Bearer <token>` per attempt, so a client-supplied
+/// `authorization` header is dropped to avoid sending both.
+pub(super) fn forwardable_headers(
+    headers: &HeaderMap,
+    has_api_key: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut forwardable = Vec::new();
+    for (name, value) in headers {
+        if has_api_key && name.as_str() == "authorization" {
+            continue;
+        }
+        if is_forwardable_request_header(name) {
+            forwardable.push((name.clone(), value.clone()));
+        }
+    }
+    forwardable
 }
 
 fn is_forwardable_response_header(name: &HeaderName) -> bool {

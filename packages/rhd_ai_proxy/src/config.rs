@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use reqwest::Url;
 use serde::Deserialize;
 
+mod decisions;
+
+pub use decisions::{DecisionProvider, Decisions};
+
 /// Root configuration: `{ proxy: {...} }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +40,10 @@ pub struct Proxy {
     /// Optional sliding-window limit on upstream requests.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    /// Optional Decisions endpoint (`POST` on each of its paths), served by a
+    /// prioritized list of providers.
+    #[serde(default)]
+    pub decisions: Option<Decisions>,
 }
 
 /// Upstream rate limit (`proxy.rateLimit`): at most `requests` sends within any
@@ -157,6 +165,8 @@ pub enum ConfigError {
     InvalidRateLimit { detail: String },
     #[error("invalid maxConcurrentRequests: {detail}")]
     InvalidMaxConcurrentRequests { detail: String },
+    #[error("invalid decisions configuration: {detail}")]
+    InvalidDecisions { detail: String },
     #[error("environment variable {env:?} referenced by apiKey is not set")]
     MissingEnvVar { env: String },
     #[error("logging database error: {0}")]
@@ -200,6 +210,9 @@ impl Config {
                 detail: "maxConcurrentRequests must be at least 1".to_string(),
             });
         }
+        if let Some(decisions) = &config.proxy.decisions {
+            decisions.validate(&config.proxy.target_url()?)?;
+        }
         Ok(config)
     }
 
@@ -238,15 +251,19 @@ impl Config {
     }
 }
 
+/// Parses an absolute http(s) URL with a host, the only form an upstream URL
+/// may take (`target.path` and absolute `decisions.providers[].path` alike).
+fn parse_absolute_http_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    let is_http = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+    is_http.then_some(url)
+}
+
 impl Proxy {
     /// Parsed and validated target base URL.
     pub fn target_url(&self) -> Result<Url, ConfigError> {
-        let url = Url::parse(&self.target.path)
-            .map_err(|_| ConfigError::InvalidTargetPath(self.target.path.clone()))?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err(ConfigError::InvalidTargetPath(self.target.path.clone()));
-        }
-        Ok(url)
+        parse_absolute_http_url(&self.target.path)
+            .ok_or_else(|| ConfigError::InvalidTargetPath(self.target.path.clone()))
     }
 
     /// Resolved API key token, if configured. Reads the environment variable on every call
@@ -262,5 +279,7 @@ impl Proxy {
 
 #[cfg(test)]
 mod config_tests;
+#[cfg(test)]
+mod decisions_tests;
 #[cfg(test)]
 mod rate_limit_tests;

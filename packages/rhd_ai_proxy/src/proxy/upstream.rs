@@ -101,6 +101,11 @@ impl<S: Stream> Stream for PermitStream<S> {
 
 /// Sends the request upstream, applying admission control and the retry policy.
 ///
+/// `api_key` is sent as `Authorization: Bearer <token>` on every attempt,
+/// overriding any `authorization` header in `headers`; the completions path
+/// passes the proxy's own key, the decisions path the key of the provider
+/// being tried.
+///
 /// Each attempt takes a concurrency slot and a rate-limit slot, then rebuilds a
 /// fresh request from the pre-collected headers and a cloned body slice; a
 /// timed-out attempt is aborted by dropping the `send` future (reqwest closes
@@ -118,8 +123,12 @@ impl<S: Stream> Stream for PermitStream<S> {
 /// cooldown (see [`crate::rate_limit::RateLimiter::penalize`]) and is resent
 /// verbatim once that has passed, at most [`MAX_RATE_LIMIT_RETRIES`] times per
 /// client request — the next `429` is returned and piped through unchanged.
+// The per-provider `api_key` is the eighth parameter, one over clippy's
+// limit; grouping them would churn the completions hot path for no gain.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_upstream(
     state: &ProxyState,
+    api_key: Option<&str>,
     method: Method,
     target_url: Url,
     headers: &[(HeaderName, HeaderValue)],
@@ -161,7 +170,7 @@ pub(super) async fn send_upstream(
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
-        if let Some(token) = &state.api_key {
+        if let Some(token) = api_key {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         let attempt_body = if continue_on_retry && last_attempt_timed_out {
@@ -321,6 +330,6 @@ fn build_timed_forward_body(
         .body(reqwest::Body::wrap_stream(stream))
 }
 
-fn millis(duration: Duration) -> f64 {
+pub(super) fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
