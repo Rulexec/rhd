@@ -146,6 +146,8 @@ async fn spawn_proxy_with_retry(
         models,
         retry,
         logging: None,
+        max_concurrent_requests: None,
+        rate_limit: None,
     };
     let state = Arc::new(ProxyState::new(&config).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

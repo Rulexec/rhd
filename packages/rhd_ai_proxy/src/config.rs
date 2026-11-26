@@ -29,6 +29,26 @@ pub struct Proxy {
     /// Optional chat logging into a standalone SQLite database.
     #[serde(default)]
     pub logging: Option<Logging>,
+    /// Optional cap on requests in flight to the upstream at once; further
+    /// requests wait in a FIFO queue for a free slot.
+    #[serde(default)]
+    pub max_concurrent_requests: Option<u32>,
+    /// Optional sliding-window limit on upstream requests.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// Upstream rate limit (`proxy.rateLimit`): at most `requests` sends within any
+/// sliding window of `perSeconds` seconds. Requests beyond it wait in a FIFO
+/// queue instead of being proxied; an upstream `429` additionally pauses the
+/// proxy for a growing cooldown before the request is retried.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RateLimit {
+    /// Maximum requests sent upstream within one window.
+    pub requests: u32,
+    /// Window length in seconds.
+    pub per_seconds: u64,
 }
 
 /// Upstream timeout & transparent retry configuration (`proxy.retry`).
@@ -133,6 +153,10 @@ pub enum ConfigError {
     InvalidTargetPath(String),
     #[error("invalid retry configuration: {detail}")]
     InvalidRetry { detail: String },
+    #[error("invalid rateLimit configuration: {detail}")]
+    InvalidRateLimit { detail: String },
+    #[error("invalid maxConcurrentRequests: {detail}")]
+    InvalidMaxConcurrentRequests { detail: String },
     #[error("environment variable {env:?} referenced by apiKey is not set")]
     MissingEnvVar { env: String },
     #[error("logging database error: {0}")]
@@ -158,6 +182,23 @@ impl Config {
                     detail: "maxAttempts must be at least 1".to_string(),
                 });
             }
+        }
+        if let Some(rate_limit) = &config.proxy.rate_limit {
+            if rate_limit.requests == 0 {
+                return Err(ConfigError::InvalidRateLimit {
+                    detail: "requests must be at least 1".to_string(),
+                });
+            }
+            if rate_limit.per_seconds == 0 {
+                return Err(ConfigError::InvalidRateLimit {
+                    detail: "perSeconds must be at least 1".to_string(),
+                });
+            }
+        }
+        if config.proxy.max_concurrent_requests == Some(0) {
+            return Err(ConfigError::InvalidMaxConcurrentRequests {
+                detail: "maxConcurrentRequests must be at least 1".to_string(),
+            });
         }
         Ok(config)
     }
@@ -221,3 +262,5 @@ impl Proxy {
 
 #[cfg(test)]
 mod config_tests;
+#[cfg(test)]
+mod rate_limit_tests;

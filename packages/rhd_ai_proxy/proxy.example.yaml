@@ -24,6 +24,16 @@ proxy:
   #   # is byte-distinct (identical resends were observed to stall again).
   #   # Default true; false restores byte-identical resends.
   #   continueOnRetry: true
+  # Optional: at most 5 requests in flight to the target at once; further
+  # requests wait in a FIFO queue for a free slot.
+  # maxConcurrentRequests: 5
+  # Optional: at most 10 upstream requests within any 1-second window; further
+  # requests wait in a FIFO queue. Also enables the reactive 429 backoff: an
+  # upstream 429 pauses the proxy for a growing cooldown (1s, 2s, 4s ...),
+  # then the request is resent, at most twice.
+  # rateLimit:
+  #   requests: 10
+  #   perSeconds: 1
   # Optional: record every completions chat into a SQLite database.
   # Path is a folder, resolved relative to this config file.
   logging:

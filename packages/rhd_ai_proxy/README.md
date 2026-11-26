@@ -2,31 +2,38 @@
 
 A small utility binary (not part of the core product): an OpenAI-compatible reverse proxy that
 forwards requests to a target provider and injects per-model `extraBody` fields into completion
-requests. Streaming (SSE) responses are piped through unchanged. An optional `logging` section
-records every completions chat into a SQLite database for inspection and debugging.
+requests. Streaming (SSE) responses are piped through unchanged. Optional limits cap the request
+rate and the number of concurrent requests — the excess is queued — with a reactive backoff when
+the provider answers `429`. An optional `logging` section records every completions chat into a
+SQLite database for inspection and debugging.
 
 ## What it does
 
 1. Listens on `proxy.port` (bound to `127.0.0.1`).
 2. For every incoming request:
-   - Strips a leading `/v1` from the path and appends the remainder to `proxy.target.path`
-     (so `http://localhost:1234/v1/chat/completions` → `https://example.org/raw/openrouter/v1/chat/completions`).
-   - Forwards all headers except `host`, `content-length`, and hop-by-hop headers
-     (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`).
-     The `Host` header is derived from the target URL automatically.
-   - When `proxy.target.apiKey` is configured, an `Authorization: Bearer <token>` header is
-     sent to the target on every request, replacing any `Authorization` header supplied by
-     the client. When no `apiKey` is configured, the client's `Authorization` header is
-     forwarded unchanged.
-   - If the path is a completions endpoint (`/chat/completions` or `/completions`), the body is a
-     JSON object, and its `model` matches a key in `proxy.models`, the model's `extraBody` keys are
-     merged into the **top level** of the request body.
-   - When `proxy.logging` is configured, completions requests are recorded into a SQLite
-     database (see [Chat logging](#chat-logging)).
+    - Strips a leading `/v1` from the path and appends the remainder to `proxy.target.path`
+      (so `http://localhost:1234/v1/chat/completions` → `https://example.org/raw/openrouter/v1/chat/completions`).
+    - Forwards all headers except `host`, `content-length`, and hop-by-hop headers
+      (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`).
+      The `Host` header is derived from the target URL automatically.
+    - When `proxy.target.apiKey` is configured, an `Authorization: Bearer <token>` header is
+      sent to the target on every request, replacing any `Authorization` header supplied by
+      the client. When no `apiKey` is configured, the client's `Authorization` header is
+      forwarded unchanged.
+    - When `proxy.maxConcurrentRequests` or `proxy.rateLimit` is configured, the request first
+      waits in a FIFO queue for a free slot before it is sent upstream (see
+      [Rate limiting, concurrency cap & 429 backoff](#rate-limiting-concurrency-cap--429-backoff)).
+    - If the path is a completions endpoint (`/chat/completions` or `/completions`), the body is a
+      JSON object, and its `model` matches a key in `proxy.models`, the model's `extraBody` keys are
+      merged into the **top level** of the request body.
+    - When `proxy.logging` is configured, completions requests are recorded into a SQLite
+      database (see [Chat logging](#chat-logging)).
 3. Pipes the upstream response (status, headers, raw byte stream) back to the client, so SSE
-   streaming works with no buffering. Upstream connection failures produce `502 Bad Gateway`;
-   with `proxy.retry` configured, completions requests that get no response headers in time are
-   aborted and transparently retried (see [Upstream timeout & retry](#upstream-timeout--retry)).
+    streaming works with no buffering. Upstream connection failures produce `502 Bad Gateway`;
+    with `proxy.retry` configured, completions requests that get no response headers in time are
+    aborted and transparently retried (see [Upstream timeout & retry](#upstream-timeout--retry));
+    with `proxy.rateLimit` configured, an upstream `429` triggers a backoff and a transparent
+    resend (see [Rate limiting, concurrency cap & 429 backoff](#rate-limiting-concurrency-cap--429-backoff)).
 
 ## Configuration
 
@@ -53,6 +60,14 @@ proxy:
     # is byte-distinct (identical resends were observed to stall again).
     # Default true; false restores byte-identical resends.
     continueOnRetry: true
+  # Optional: at most 5 requests in flight to the target at once; further
+  # requests wait in a FIFO queue for a free slot.
+  maxConcurrentRequests: 5
+  # Optional: at most 10 upstream requests within any 1-second window; further
+  # requests wait in a FIFO queue. Also enables the reactive 429 backoff.
+  rateLimit:
+    requests: 10
+    perSeconds: 1
   # Optional: record every completions chat into a SQLite database.
   logging:
     path: ./proxy-logs
@@ -65,6 +80,9 @@ proxy:
 - `retry` is optional and disabled when omitted. `responseTimeoutSecs` must be ≥ 1;
   `maxAttempts` (total attempts, `1` = no retry) defaults to `3`; `continueOnRetry` defaults
   to `true` (see [Upstream timeout & retry](#upstream-timeout--retry)).
+- `maxConcurrentRequests` is optional; when omitted there is no cap. It must be ≥ 1.
+- `rateLimit` is optional and disabled when omitted. `requests` and `perSeconds` must both be
+  ≥ 1 (see [Rate limiting, concurrency cap & 429 backoff](#rate-limiting-concurrency-cap--429-backoff)).
 - `logging.path` is a folder for the database file (`chats.sqlite3`); relative paths are resolved
   against the config file location. The folder is created when missing. Omit the section to
   disable logging entirely.
@@ -98,7 +116,10 @@ arrive).
 |---|---|
 | No response headers within `responseTimeoutSecs` | yes — attempt aborted and resent |
 | Transport error (connection refused / reset / TLS) | yes |
-| HTTP response received (any status, incl. 429/5xx) | no — piped through unchanged |
+| HTTP response received (any status, incl. 429/5xx) | no — piped through unchanged¹ |
+
+¹ With `proxy.rateLimit` configured, a `429` is additionally resent after a backoff — see
+[Rate limiting, concurrency cap & 429 backoff](#rate-limiting-concurrency-cap--429-backoff).
 
 Semantics:
 
@@ -129,8 +150,62 @@ Semantics:
   from the request being fully uploaded (`upload_done`) to the first response byte — the pure
   "provider has my request, when does it answer?" number (connect/TLS/upload live in
   `upstream_upload_ms`). Time burned on aborted attempts accumulates in `retry_wasted_ms`, so
-  the client-perceived wait ≈ pre-send phases + `retry_wasted_ms` + `upstream_upload_ms` +
-  `provider_ttfb_ms`.
+  the client-perceived wait ≈ pre-send phases + `concurrency_wait_ms` + `rate_limit_wait_ms` +
+  `retry_wasted_ms` + `upstream_upload_ms` + `provider_ttfb_ms`.
+
+## Rate limiting, concurrency cap & 429 backoff
+
+Two optional limits keep the proxy inside the provider's quotas. Both are checked **before** an
+upstream send: a request that would exceed a limit is not proxied right away — it waits in a FIFO
+queue (arrival order; a retried request re-enters at the back) and goes out as soon as the limit
+allows. The client only perceives the added latency.
+
+```yaml
+proxy:
+  # At most 5 requests in flight to the target at once.
+  maxConcurrentRequests: 5
+  # At most 20 requests within any 10-second window.
+  rateLimit:
+    requests: 20
+    perSeconds: 10
+```
+
+| Limit | What counts as one slot | When a slot frees |
+|---|---|---|
+| `maxConcurrentRequests` | a request in flight: from its upstream send until its response stream ends (a streaming response holds its slot until the last chunk) | when the response stream ends |
+| `rateLimit` | an upstream send, by its start time, inside a sliding window of `perSeconds` seconds — bursty: an empty window admits `requests` sends at once | as its oldest send leaves the window |
+
+Semantics:
+
+- Both apply to **every** upstream send, whatever the path (`GET /v1/models` included), and
+  retries included: each attempt takes fresh slots.
+- A request takes its in-flight slot first and its rate-limit slot second, so the rate is accounted
+  at the moment the request actually leaves the proxy — never while it is still queued. (Taking
+  them the other way round would let requests released by the concurrency cap leave in a burst
+  on stale rate slots.) A consequence to keep in mind when reading logs: requests waiting for a
+  rate slot hold in-flight slots while they wait, so requests queued *behind* them report
+  `concurrency limit reached` even though the root cause is the rate limit or a `429` cooldown —
+  the `rate limit reached` / `upstream rate limited (429)` lines just before it tell the story.
+- Both limits are process-local: several proxies in front of one provider each get their own budget.
+
+An upstream `429` while `proxy.rateLimit` is configured is **not** piped through right away:
+
+- The limiter pauses for a cooldown, which holds back every queued and retried request — the
+  proxy's rate drops until the provider stops throttling.
+- The cooldown starts at 1 s and doubles with every consecutive `429` (2 s, 4 s, …), capped at
+  30 s. The response's `retry-after` hint is honoured as a lower bound under the same cap
+  (delta-seconds; `1.5s` and `1500ms` are accepted, HTTP-dates are ignored). Any other upstream
+  response ends the streak, so the next `429` starts over at 1 s.
+- The throttled request itself is resent **verbatim** after the cooldown (no "Continue" nudge — the
+  provider never processed it), at most 2 times per client request. The third `429` is passed
+  through to the client unchanged, status and body.
+- These resends have their own budget and do not count against `retry.maxAttempts`.
+- Without `rateLimit`, a `429` is piped through at once like any other upstream status.
+
+Queueing and backoff are invisible in the logging database (one request row per client request,
+with the final outcome); they show up in `tracing` and in the timing summary
+(`concurrency_wait_ms`, `rate_limit_wait_ms`; a `429` round trip plus its cooldown lands in
+`retry_wasted_ms`).
 
 ## Usage
 
@@ -287,9 +362,16 @@ Per request (via `tracing`, level controlled by `RUST_LOG`, default `info`):
   aborted retry attempt, when `proxy.retry` is configured.
 - `appended continue nudge to retry attempt` (debug) — when a timeout-retry body was modified
   with the "Continue" nudge (message content is never logged).
+- `rate limit reached, request queued` / `concurrency limit reached, request queued` (info) —
+  attempt and `queued_ms`, when a send waited at least 50 ms for a slot (shorter waits appear
+  only in the timing summary's `rate_limit_wait_ms` / `concurrency_wait_ms`).
+- `upstream rate limited (429), backing off before retry` (warn) — attempt, resend count, the
+  applied `backoff_ms` and the upstream `retry_after_ms` hint, if any; once the resends are spent,
+  `upstream rate limited (429), retry budget exhausted; passing the response through` (warn).
 - `upstream responded` — upstream status code, `ttfb_ms`, and attempt count;
   `upstream exchange failed` (error) on terminal timeout/transport failure.
 - `chat logging enabled` — database path, when `proxy.logging` is configured.
+- `rate limit enabled` / `concurrency limit enabled` — the configured limits at startup.
 
 ## Development
 
@@ -303,7 +385,14 @@ error passthrough, `502` on unreachable upstream, and the timeout/retry mechanis
 retries carrying the Continue nudge with per-attempt suffixes, the `tool_calls`/prompt-body
 guards, opt-out byte-identical resends via `continueOnRetry: false`, nudges never appearing in
 the logging database, `504` on exhaustion, transport-error retries, completions-only gating,
-and the disabled-by-default wait-forever behavior). Logging integration tests
+and the disabled-by-default wait-forever behavior). Queue tests (`tests/queue_tests.rs`) cover
+the sliding-window rate limit (burst up to the limit, queueing beyond it, non-completions paths
+included) and the concurrency cap (exact in-flight count against a held upstream, the slot held
+until a streaming response ends, nothing queued without limits). Backoff tests
+(`tests/backoff_tests.rs`) cover the 429 handling (transparent verbatim resend after the
+`retry-after` hint and after the base cooldown, the cooldown shared and doubled by concurrent
+429s, pass-through once the resends are spent, and the unchanged pass-through without
+`rateLimit`). Logging integration tests
 (`tests/logging_tests.rs`) cover chat classification (continuations, retries, sub-chat subsets
 branching into separate chats, edited-history forks), raw + assembled storage for streaming and
 non-streaming responses, tool-call and tool-result persistence to `messages`, upstream failure

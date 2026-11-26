@@ -37,6 +37,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "chat logging enabled"
         );
     }
+    if let Some(rate_limit) = &config.proxy.rate_limit {
+        tracing::info!(
+            requests = rate_limit.requests,
+            per_seconds = rate_limit.per_seconds,
+            "rate limit enabled"
+        );
+    }
+    if let Some(max_concurrent_requests) = config.proxy.max_concurrent_requests {
+        tracing::info!(max_concurrent_requests, "concurrency limit enabled");
+    }
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{}", config.proxy.port);

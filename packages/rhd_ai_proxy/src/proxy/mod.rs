@@ -1,23 +1,31 @@
-//! HTTP forwarding: URL building, header filtering, request forwarding (with
-//! optional upstream timeout + transparent retry), streaming pass-through.
+//! HTTP forwarding: URL building, header filtering, the request handler, and
+//! streaming pass-through. Forwarding comes with optional upstream timeout +
+//! transparent retry, admission control (concurrency cap, rate limit) and a
+//! reactive `429` backoff; the upstream send loop itself lives in [`upstream`].
+
+mod upstream;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderName, HeaderValue, Method};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use reqwest::Url;
+use tokio::sync::Semaphore;
 
 use crate::config::{ConfigError, ModelConfig, Proxy as ProxyConfig};
 use crate::logging::{capture_body, fail_logging, start_logging, LoggingContext, LoggingDb};
+use crate::rate_limit::RateLimiter;
 use crate::timing::ExchangeTimings;
-use crate::transform::{
-    append_continue_message, inject_extra_body, is_completions_path, normalize_path,
-};
+use crate::transform::{inject_extra_body, is_completions_path, normalize_path};
+
+use upstream::{send_upstream, UpstreamResponse};
 
 const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
 
@@ -33,6 +41,11 @@ pub struct ProxyState {
     retry: Option<RetryPolicy>,
     /// Chat logging database, when `proxy.logging` is configured.
     logging: Option<Arc<LoggingDb>>,
+    /// Sliding-window rate limiter, when `proxy.rateLimit` is configured.
+    rate_limit: Option<RateLimiter>,
+    /// In-flight cap, when `proxy.maxConcurrentRequests` is configured. A permit
+    /// is held from an upstream send until its response stream ends.
+    concurrency: Option<Arc<Semaphore>>,
 }
 
 /// Resolved `proxy.retry` configuration in runtime form.
@@ -41,7 +54,7 @@ struct RetryPolicy {
     response_timeout: Duration,
     max_attempts: u32,
     /// Append a "Continue" user message to timeout-retry bodies (see
-    /// [`append_continue_message`]).
+    /// [`crate::transform::append_continue_message`]).
     continue_on_retry: bool,
 }
 
@@ -56,6 +69,15 @@ impl ProxyState {
             max_attempts: retry.max_attempts,
             continue_on_retry: retry.continue_on_retry,
         });
+        let rate_limit = config.rate_limit.as_ref().map(|limit| {
+            RateLimiter::new(
+                limit.requests as usize,
+                Duration::from_secs(limit.per_seconds),
+            )
+        });
+        let concurrency = config
+            .max_concurrent_requests
+            .map(|max| Arc::new(Semaphore::new(max as usize)));
         Ok(Self {
             client: reqwest::Client::new(),
             target_base: config.target_url()?,
@@ -63,6 +85,8 @@ impl ProxyState {
             api_key: config.api_key()?,
             retry,
             logging,
+            rate_limit,
+            concurrency,
         })
     }
 }
@@ -138,7 +162,9 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     }
 
     // Retry (timeout + attempts) applies to completions paths only; everything
-    // else forwards exactly as before: one attempt, no timeout.
+    // else forwards exactly as before: one attempt, no timeout. Admission
+    // control (concurrency cap, rate limit) and the 429 backoff apply to every
+    // upstream send.
     let policy = state
         .retry
         .as_ref()
@@ -198,123 +224,6 @@ enum UpstreamFailure {
     Transport { err: reqwest::Error, attempts: u32 },
 }
 
-/// Sends the request upstream, applying the retry policy when configured.
-///
-/// Each attempt rebuilds a fresh request from the pre-collected headers and a
-/// cloned body slice; a timed-out attempt is aborted by dropping the `send`
-/// future (reqwest closes the in-flight connection — mid-response connections
-/// never return to the pool). Response-header timeouts and transport errors
-/// are retried; any received HTTP response (including 4xx/5xx) is returned
-/// as-is. With `continue_on_retry`, timeout retries append a "Continue" user
-/// message to the body (byte-distinct per attempt, never logged); transport
-/// retries resend verbatim — the provider never saw the body. `policy = None`
-/// performs a single attempt with no timeout — wire behavior identical to the
-/// pre-retry proxy.
-async fn send_upstream(
-    state: &ProxyState,
-    method: Method,
-    target_url: Url,
-    headers: &[(HeaderName, HeaderValue)],
-    body: &[u8],
-    policy: Option<&RetryPolicy>,
-    timings: &Arc<ExchangeTimings>,
-) -> Result<reqwest::Response, UpstreamFailure> {
-    let (response_timeout, max_attempts, continue_on_retry) = match policy {
-        Some(policy) => (
-            Some(policy.response_timeout),
-            policy.max_attempts,
-            policy.continue_on_retry,
-        ),
-        None => (None, 1, false),
-    };
-    let mut attempt: u32 = 0;
-    // Why the previous attempt was aborted; only timeout retries get the
-    // "Continue" nudge (a transport error means the provider never saw the
-    // body, so there is nothing to cache-bust).
-    let mut last_attempt_timed_out = false;
-    loop {
-        attempt += 1;
-        let mut builder = state.client.request(method.clone(), target_url.clone());
-        for (name, value) in headers {
-            builder = builder.header(name, value);
-        }
-        if let Some(token) = &state.api_key {
-            builder = builder.header("authorization", format!("Bearer {token}"));
-        }
-        let attempt_body = if continue_on_retry && last_attempt_timed_out {
-            let nudged = append_continue_message(body, attempt);
-            if nudged.as_slice() != body {
-                tracing::debug!(attempt, "appended continue nudge to retry attempt");
-            }
-            nudged
-        } else {
-            body.to_vec()
-        };
-        builder = build_timed_forward_body(builder, attempt_body, timings);
-
-        timings.mark_send_started();
-        let attempt_started = Instant::now();
-        let outcome = match response_timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, builder.send()).await {
-                Ok(outcome) => outcome,
-                Err(_elapsed) => {
-                    timings.add_retry_wasted(attempt_started.elapsed());
-                    if attempt < max_attempts {
-                        tracing::warn!(attempt, max_attempts, "upstream response timeout, retrying");
-                        last_attempt_timed_out = true;
-                        continue;
-                    }
-                    timings.set_attempts(attempt);
-                    return Err(UpstreamFailure::Timeout { attempts: attempt, timeout });
-                }
-            },
-            None => builder.send().await,
-        };
-        match outcome {
-            Ok(response) => {
-                timings.set_attempts(attempt);
-                return Ok(response);
-            }
-            Err(err) => {
-                timings.add_retry_wasted(attempt_started.elapsed());
-                if attempt < max_attempts {
-                    tracing::warn!(attempt, max_attempts, %err, "upstream request failed, retrying");
-                    last_attempt_timed_out = false;
-                    continue;
-                }
-                timings.set_attempts(attempt);
-                return Err(UpstreamFailure::Transport { err, attempts: attempt });
-            }
-        }
-    }
-}
-
-/// Wraps the forward body in a single-chunk stream that records when reqwest
-/// hands it to the upstream connection (`upload_done` boundary, ≈ write-to-socket
-/// time for the buffered body, including connect/TLS on a pool miss).
-///
-/// An explicit `content-length` keeps identity framing identical to the previous
-/// known-length body — without it an unknown-length stream would switch the
-/// request to chunked transfer-encoding. Empty bodies are forwarded as before.
-fn build_timed_forward_body(
-    builder: reqwest::RequestBuilder,
-    body: Vec<u8>,
-    timings: &Arc<ExchangeTimings>,
-) -> reqwest::RequestBuilder {
-    if body.is_empty() {
-        return builder.body(Vec::<u8>::new());
-    }
-    let len = body.len();
-    let body_timings = Arc::clone(timings);
-    let stream = async_stream::stream! {
-        body_timings.mark_upload_done();
-        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(body));
-    };
-    builder
-        .header("content-length", len.to_string())
-        .body(reqwest::Body::wrap_stream(stream))
-}
-
 /// Appends the normalized path (and query) to the target base path.
 fn build_target_url(
     base: &Url,
@@ -345,7 +254,7 @@ fn build_target_url(
 /// ends; without logging the task only records stream-boundary timings and emits the
 /// exchange summary.
 async fn pipe_upstream_response(
-    upstream: reqwest::Response,
+    upstream: UpstreamResponse,
     logging: Option<LoggingContext>,
     timings: Arc<ExchangeTimings>,
 ) -> Response {
@@ -359,7 +268,7 @@ async fn pipe_upstream_response(
             }
         }
     }
-    let stream = upstream.bytes_stream();
+    let stream = upstream.into_body_stream();
     // JSON responses (non-streaming) get `choices[0].message` extracted as the
     // assembled message; anything else is treated as a streaming SSE body.
     let response_is_json = headers
@@ -403,71 +312,4 @@ fn is_forwardable_request_header(name: &HeaderName) -> bool {
 
 fn is_forwardable_response_header(name: &HeaderName) -> bool {
     !is_hop_by_hop(name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::http::header;
-
-    fn url(s: &str) -> Url {
-        Url::parse(s).unwrap()
-    }
-
-    #[test]
-    fn builds_target_url_with_v1_normalized() {
-        let base = url("https://example.org/raw/openrouter/v1");
-        let normalized = normalize_path("/v1/chat/completions");
-        let built = build_target_url(&base, &normalized, None).unwrap();
-        assert_eq!(
-            built.as_str(),
-            "https://example.org/raw/openrouter/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn builds_target_url_without_v1_prefix() {
-        let base = url("https://example.org/raw/openrouter/v1");
-        let normalized = normalize_path("/chat/completions");
-        let built = build_target_url(&base, &normalized, None).unwrap();
-        assert_eq!(
-            built.as_str(),
-            "https://example.org/raw/openrouter/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn builds_target_url_with_query_and_trailing_slash_base() {
-        let base = url("http://127.0.0.1:9000/v1/");
-        let normalized = normalize_path("/v1/chat/completions");
-        let built = build_target_url(&base, &normalized, Some("foo=bar")).unwrap();
-        assert_eq!(built.as_str(), "http://127.0.0.1:9000/v1/chat/completions?foo=bar");
-    }
-
-    #[test]
-    fn builds_target_url_on_host_only_base() {
-        let base = url("http://127.0.0.1:9000");
-        let normalized = normalize_path("/v1/chat/completions");
-        let built = build_target_url(&base, &normalized, None).unwrap();
-        assert_eq!(built.as_str(), "http://127.0.0.1:9000/chat/completions");
-    }
-
-    #[test]
-    fn request_headers_drop_host_content_length_and_hop_by_hop() {
-        assert!(!is_forwardable_request_header(&header::HOST));
-        assert!(!is_forwardable_request_header(&header::CONTENT_LENGTH));
-        assert!(!is_forwardable_request_header(&header::CONNECTION));
-        assert!(!is_forwardable_request_header(&header::TRANSFER_ENCODING));
-        assert!(is_forwardable_request_header(&header::AUTHORIZATION));
-        assert!(is_forwardable_request_header(&header::CONTENT_TYPE));
-        assert!(is_forwardable_request_header(&header::ACCEPT));
-    }
-
-    #[test]
-    fn response_headers_keep_content_type_but_drop_transfer_encoding() {
-        assert!(!is_forwardable_response_header(&header::TRANSFER_ENCODING));
-        assert!(!is_forwardable_response_header(&header::UPGRADE));
-        assert!(is_forwardable_response_header(&header::CONTENT_TYPE));
-        assert!(is_forwardable_response_header(&header::CONTENT_LENGTH));
-    }
 }

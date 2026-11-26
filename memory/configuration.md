@@ -44,7 +44,7 @@ A `children` entry for the sub-chat plugin (the binary takes CLI args only — n
 
 ## AI Proxy
 
-`packages/rhd_ai_proxy/src/config.rs`: YAML config with `Proxy`, `Target`, `EnvApiKey`, `ModelConfig`, `Retry` structs; strict parsing via `deny_unknown_fields`. Optional `proxy.retry` (`responseTimeoutSecs` ≥ 1, `maxAttempts` default 3, disabled when omitted) aborts and transparently retries completions requests that get no upstream response headers in time — terminal `504` on timeout exhaustion, `502` on transport exhaustion; other paths are never timed out or retried.
+`packages/rhd_ai_proxy/src/config.rs`: YAML config with `Proxy`, `Target`, `EnvApiKey`, `ModelConfig`, `Retry`, `RateLimit` structs; strict parsing via `deny_unknown_fields`. Optional `proxy.retry` (`responseTimeoutSecs` ≥ 1, `maxAttempts` default 3, disabled when omitted) aborts and transparently retries completions requests that get no upstream response headers in time — terminal `504` on timeout exhaustion, `502` on transport exhaustion; other paths are never timed out or retried. Optional `proxy.maxConcurrentRequests` (≥ 1) caps requests in flight and optional `proxy.rateLimit` (`requests` ≥ 1 per sliding window of `perSeconds` ≥ 1) caps the send rate; both apply to every upstream send (retries included) and queue the excess FIFO before the send (`src/rate_limit.rs`, `src/proxy/upstream.rs`). With `rateLimit` on, an upstream `429` pauses the limiter for a cooldown (1 s, doubling per consecutive 429, capped at 30 s, `retry-after` as a lower bound) and the request is resent verbatim at most twice before the `429` is passed through.
 
 ## CLI (`rhd_app`)
 
