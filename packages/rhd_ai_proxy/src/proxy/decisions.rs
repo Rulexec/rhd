@@ -24,6 +24,7 @@ use super::decisions_response::{normalized_success, AttemptOutcome};
 use super::upstream::millis;
 use super::{ProxyState, MAX_REQUEST_BODY_BYTES};
 use crate::config::{ConfigError, Decisions};
+use crate::logging::decisions::start_decision_logging;
 use crate::timing::ExchangeTimings;
 
 use exchange::{try_provider, Attempt};
@@ -148,33 +149,49 @@ pub(super) async fn handle_decisions(
         Ok(raw) => raw,
         Err(err) => {
             let message = format!("failed to read request body: {err}");
+            // Nothing was received whole, so there is no row to complete.
             return reject(
                 &timings,
+                None,
                 StatusCode::BAD_REQUEST,
                 "unreadable body",
                 &message,
-            );
+            )
+            .await;
         }
     };
     timings.mark_body_read();
+    // Start logging before validation and forwarding, so a request the proxy
+    // rejects, or one that never completes, still leaves its row.
+    let log = match &state.logging {
+        Some(db) => {
+            start_decision_logging(Arc::clone(db), parts.uri.path(), &raw, &timings).await
+        }
+        None => None,
+    };
+    timings.mark_db_record();
     let parsed = match parse_request(&raw) {
         Ok(parsed) => parsed,
-        Err(message) => return reject(&timings, StatusCode::BAD_REQUEST, "invalid body", &message),
+        Err(message) => {
+            return reject(&timings, log, StatusCode::BAD_REQUEST, "invalid body", &message).await
+        }
     };
     let Some(decisions) = state.decisions.as_ref() else {
         return reject(
             &timings,
+            log,
             StatusCode::INTERNAL_SERVER_ERROR,
             "not configured",
             "decisions endpoint is not configured",
-        );
+        )
+        .await;
     };
     let (mode, chain) = match decisions.chain_for(&parsed.model) {
         Some(chain) => chain,
         None => {
             let known = decisions.known_models().join(", ");
             let message = format!("unknown model {:?}; known models: {known}", parsed.model);
-            return reject(&timings, StatusCode::NOT_FOUND, "unknown model", &message);
+            return reject(&timings, log, StatusCode::NOT_FOUND, "unknown model", &message).await;
         }
     };
     let names: Vec<&str> = chain
@@ -216,7 +233,7 @@ pub(super) async fn handle_decisions(
                 provider: Some(provider.name.clone()),
                 headers: attempt.headers,
             };
-            return respond(reply, attempted, &timings);
+            return respond(reply, attempted, &timings, log).await;
         }
         tracing::warn!(
             provider = %attempt.provider,
@@ -240,7 +257,7 @@ pub(super) async fn handle_decisions(
         decisions.response_timeout,
         started.elapsed(),
     );
-    respond(reply, attempted, &timings)
+    respond(reply, attempted, &timings, log).await
 }
 
 /// The request body: a JSON object with a string `model`.

@@ -2,13 +2,14 @@
 
 Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite database produced by
 `rhd_ai_proxy`'s `proxy.logging` feature. Dev-only tool run via vite dev on port 5174
-(`strictPort`). Sibling of `frontend/`, not a route inside it.
+(`strictPort`). Sibling of `frontend/`, not a route inside it. Two header tabs: **Chats** (the
+completions log) and **Decisions** (the requests served by the proxy's Decisions endpoint).
 
 ## What it does
 
 - Chats sidebar: logged chats (title, model, relative time, request count), most recently
   active first.
-- Chat detail: the chat's normalized conversation from the logging `messages` table (schema v2)
+- Chat detail: the chat's normalized conversation from the logging `messages` table (schema v3)
   — system/user/assistant/tool turns in seq order, assistant content markdown-rendered, tool
   calls with pretty-printed arguments, tool results with name/`tool_call_id` — plus a tail
   state for the latest request (⏳ in-flight, ERR failed). Every turn (including the tail) has a
@@ -26,7 +27,18 @@ Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite databa
   render it below the timeline (bottom placement); the timeline keeps its collapse state.
 - Refresh button (header): re-fetches everything visible, preserving the selection; a selection
   that vanished after the refresh is cleared (a 404 mid-refresh counts as vanished, not as an
-  error).
+  error). Covers the Decisions tab too (see below).
+- Decisions tab: one row per decisions request (`decision_requests`), newest first, as a table
+  with **Request** (`#id`, time, path, requested `model`), **Status** (HTTP code, the provider
+  that answered, attempts, duration), **State**, **Questions** and **Results** (the reply's
+  `answers`) columns. JSON values render as pretty JSON in height-capped `<pre>`s; a string
+  `state` renders as plain text. ⏳ while `status` is null (in flight, or the reply was lost
+  when the proxy stopped); a failed request (status ≥ 400) shows its status in red and the
+  reply's `error.message` under Results. Proxy rejections (`400`, `404`) are listed with
+  0 attempts.
+- Clicking a decisions row expands `DecisionDetailView` right below it (a table row with
+  `colspan=5`): the raw request and response bodies as two `RawBodyView`s, plus × Close. A
+  second click on the row closes it. Rows are focusable `<tr>`s with `aria-expanded`.
 
 ## Running
 
@@ -34,8 +46,10 @@ Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite databa
   `proxy.logging.path` in the proxy YAML). Relative paths resolve against `frontend-proxy/`.
 - Fail-fast: dev server aborts at config load when the variable is unset (error names it),
   when the database file is missing (error says to run the proxy with logging enabled first),
-  and when `PRAGMA user_version` ≠ 2 (error names the file and the delete-or-move remedy —
-  matches the proxy's own schema guard).
+  and when `PRAGMA user_version` ≠ 3. That error names the direction: a stamped older database
+  (2) is upgraded in place by a current proxy — start it once; an unversioned one (0) must be
+  deleted or moved (the proxy rejects it too); a newer one was written by a newer
+  `rhd_ai_proxy` — update the viewer, do not delete the file.
 - `mise run dev-frontend-proxy`, `mise run check-frontend-proxy`, `mise run test-frontend-proxy`
   (the check task is part of the repo-wide `mise run check` group).
 
@@ -48,9 +62,10 @@ Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite databa
   the query layer (`src/server/queries.ts` contains only `SELECT`s; no write routes exist,
   non-GET → 405).
 - JSON API served by the middleware: `GET /api/chats`, `GET /api/chats/:id`,
-  `GET /api/requests/:id`; unknown ids → 404, failures → 500 with a JSON error envelope. The
-  Zod schemas in `src/lib/api/schemas.ts` are the single contract shared by server and client —
-  shapes cannot drift.
+  `GET /api/requests/:id`, `GET /api/decisions`, `GET /api/decisions/:id`; unknown ids → 404,
+  failures → 500 with a JSON error envelope. The Zod schemas in
+  `src/lib/api/schemas.ts` are the single contract shared by server and client — shapes cannot
+  drift.
 - Client: one MobX root store `ProxyLogsStore` (`makeAutoObservable`, generator-method flows,
   public observable fields) plus a fetch-based API client with a DI interface (`ProxyLogsApi`)
   and context injection — the same conventions as the main frontend (see
@@ -90,6 +105,27 @@ Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite databa
   `data-turn-seq` attributes, the flash is a `:global(.turn-flash)` class toggled imperatively
   (defined in `ConversationView` so it travels with turn styles), and all `scrollIntoView` calls
   go through a jsdom guard (`scrollIntoViewSafe`) so component tests exercise the wiring.
+- Header tabs (`ViewerTabs`) are controlled: `active` comes from the store's `activeView` and
+  clicks dispatch `tabChange`; `App.svelte` calls `store.setView`. While Decisions is active the
+  chats layout is only unmounted — its selection lives in the store (plus `App`'s local
+  `selectedChatId`), so switching back restores it.
+- The Decisions list is loaded once: `setView('decisions')` starts `loadDecisions()` unless
+  `decisionsLoaded` (or a load is in flight); later switches do not refetch. `refresh()` reloads
+  it only once it has been loaded, and its decisions part is independent of its chats part: each
+  reports failures in its own error field (`decisionsError` vs `chatsError`), neither blocks the
+  other, a vanished selection is closed and a 404 on the way counts as vanished.
+- `openDecision` has the same stale-apply guard as `openRequest` (the fetched detail is applied
+  only while the selection still targets that id). Its failure lands in `decisionsError` — the
+  store has one error field for all decisions failures — and `DecisionsView` shows that error in
+  place of the table, so a failed detail-open hides the list until the next Refresh (a tab switch
+  does not clear it once the list has loaded). Known trade-off of the single error field, kept
+  as planned: unlike `openRequest` on the chats tab, which fails into `detailError` and leaves
+  the timeline usable.
+- Decisions payloads: the list endpoint ships the projected `state` / `questions` / `answers`
+  parsed (same `parseJsonText` fallback as `messages.content`) and **no** bodies; the detail
+  endpoint adds both bodies as UTF-8 text (lossy). Results is `answers`, or `error.message` when
+  the reply carries an error. No per-attempt outcome, paging, filtering or auto-refresh (the
+  database has none of the former; the rest are follow-ups, like for chats).
 - Raw bodies cross the API as UTF-8 text (lossy on invalid bytes); JSON is pretty-printed
   client-side, SSE shown verbatim, both in height-capped `<pre>` blocks (bodies can be huge —
   O(N²) storage per chat by proxy design).
@@ -100,11 +136,15 @@ Read-only Svelte 5 + MobX web app that visualizes the chat-logging SQLite databa
 
 - Server: `frontend-proxy/src/server/{index,plugin,db,queries,routes,fixture}.ts` (`fixture.ts`
   duplicates the proxy's schema DDL — provenance: `packages/rhd_ai_proxy/src/logging/schema.rs`
-  — and stamps the same `user_version`; the viewer must not depend on the Rust crate)
+  — and stamps the same `user_version`; the viewer must not depend on the Rust crate; its
+  `seedDecision` fills `decision_requests`)
 - Contract: `frontend-proxy/src/lib/api/schemas.ts`
 - Client API: `frontend-proxy/src/lib/api/{ProxyLogsApi,proxyLogsApiImpl}.ts`
-- Store: `frontend-proxy/src/stores/ProxyLogsStore.ts`
-- Components: `frontend-proxy/src/lib/components/*.svelte`
+- Store: `frontend-proxy/src/stores/ProxyLogsStore.ts` (tests split: `ProxyLogsStore.test.ts`
+  for chats, `ProxyLogsStoreDecisions.test.ts` for the decisions tab)
+- Components: `frontend-proxy/src/lib/components/*.svelte` — the Decisions tab is
+  `ViewerTabs`, `DecisionsView` and `DecisionDetailView`, each with a `*Harness.svelte` and a
+  `*.test.ts`
 
 ## Related
 

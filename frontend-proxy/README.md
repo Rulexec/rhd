@@ -1,7 +1,8 @@
 # frontend-proxy
 
 Read-only web viewer for `rhd_ai_proxy` chat logging. Shows which conversations passed through
-the proxy, their reconstructed content, and the raw request/response bytes of every exchange.
+the proxy, their reconstructed content, and the raw request/response bytes of every exchange. A
+second tab lists the requests the proxy served on its Decisions endpoint.
 
 Dev-only tool: the JSON API lives in the Vite dev server middleware; there is no production
 build story. The viewer never writes to the logging database.
@@ -18,8 +19,13 @@ build story. The viewer never writes to the logging database.
 as `proxy.logging.path` in the proxy YAML. The dev server refuses to start without it (the error
 names the variable and what it must point at); it also aborts with a hint when the directory
 exists but holds no `chats.sqlite3` yet (run the proxy once with logging enabled first), and
-when the database's schema version (`PRAGMA user_version`) is anything other than 2 (delete or
-move the file — the proxy recreates it fresh on its next logged request).
+when the database's schema version (`PRAGMA user_version`) is anything other than 3:
+
+- **2** — an older database. Start `rhd_ai_proxy` once with a current build: it upgrades an older
+  database in place (adds `decision_requests`, touches nothing else), then reload this viewer.
+- **0** — an unversioned database from before versioning. The proxy rejects it too: delete or move
+  the file, then run the proxy once with logging enabled to start a fresh one.
+- **newer than 3** — written by a newer `rhd_ai_proxy`. Update this viewer; do **not** delete the file.
 
 ```sh
 npm install
@@ -64,14 +70,28 @@ Relative paths resolve against `frontend-proxy/` (npm runs the dev script there)
   to this bottom placement.
 - Refresh (header): re-fetches chats and the open selection; the selection is preserved and
   cleared only if it no longer exists after the refresh.
+- **Decisions tab** (header, next to Chats): one row per request the proxy served on its Decisions
+  endpoint, newest first, in a table — **Request** (`#id`, time, path, requested `model`),
+  **Status** (HTTP code, the provider that answered, attempts, duration), **State**, **Questions**
+  and **Results** (the reply's `answers`), each as pretty JSON; a string `state` is shown as plain
+  text. A request still being served shows ⏳; a failed one shows its status in red and the reply's
+  `error.message` under Results. Requests the proxy rejected itself (`400`, `404`) are listed too,
+  with 0 attempts.
+- Click a decisions row: its raw request and response bodies expand right below it; click the row
+  again or × Close to dismiss. Refresh covers this tab as well. Switching back to Chats restores
+  the chat you had open.
+- A failed load — the list, or the detail of a row you clicked — shows the error in place of the
+  table; press Refresh to reload.
 
 ## API (dev middleware)
 
-| Endpoint              | Returns                                              |
-|-----------------------|------------------------------------------------------|
-| GET /api/chats        | chat summaries with request counts, updated_at DESC  |
-| GET /api/chats/:id    | chat + request summaries + derived conversation      |
-| GET /api/requests/:id | request metadata + raw bodies + assembled reply      |
+| Endpoint                 | Returns                                              |
+|--------------------------|------------------------------------------------------|
+| GET /api/chats           | chat summaries with request counts, updated_at DESC  |
+| GET /api/chats/:id       | chat + request summaries + derived conversation      |
+| GET /api/requests/:id    | request metadata + raw bodies + assembled reply      |
+| GET /api/decisions       | decisions request summaries, newest first, no bodies |
+| GET /api/decisions/:id   | one decisions request + its raw request and response |
 
 Only GET is served (405 otherwise); unknown ids → 404; failures → 500 with a JSON error
 envelope. The Zod schemas in [src/lib/api/schemas.ts](src/lib/api/schemas.ts) are the single
@@ -80,7 +100,7 @@ contract shared by the middleware and the browser client.
 ## Notes
 
 - Conversation reconstruction: the view renders the proxy's normalized `messages` table
-  (logging schema v2) — request histories diff-appended by the proxy plus assembled responses,
+  (logging schema v3) — request histories diff-appended by the proxy plus assembled responses,
   in seq order. The projection columns (`content`, `tool_calls`, `tool_call_id`, `name`) are
   parsed server-side, so tool calls and tool results render as first-class turns without
   touching raw bodies. Per-request assembled replies stay reachable via each timeline row's
@@ -90,6 +110,11 @@ contract shared by the middleware and the browser client.
 - Tail states: the chat's latest request appends ⏳ while in flight or ✗ with the proxy error
   when it failed; a completed request appends nothing (its response row already ends the
   conversation — a completion without a parseable assembly is visible via the drill-down).
+- Decisions tab: reads the proxy's `decision_requests` table (schema v3). The list endpoint
+  carries the projected `state`, `questions` and `answers` as parsed JSON and **no** bodies; the
+  raw request and response bodies come from the detail endpoint of the row you open. A row whose
+  `status` is null is still being served — or lost its reply when the proxy stopped. There is no
+  paging or filtering, like the rest of the viewer.
 - Raw bodies cross the API as UTF-8 text (lossy on invalid bytes) and can be large — the O(N²)
   storage note in the proxy README applies; the views render them as plain preformatted text.
 - The database is opened in normal mode, not `readonly` (a WAL database cannot be opened

@@ -83,19 +83,21 @@ packages/rhd_ai_proxy/
 │   │   ├── mod.rs                # build_router, request handler, URL building, header filtering, streaming pass-through
 │   │   ├── upstream.rs           # send_upstream: admission (concurrency cap, rate limit), timeout, retry, 429 backoff
 │   │   ├── tests.rs              # Unit tests for the proxy module
-│   │   ├── decisions.rs          # Decisions endpoint: state, provider chain per `model`, the handler
+│   │   ├── decisions.rs          # Decisions endpoint: state, provider chain per `model`, the handler; inserts the request's logging row
 │   │   ├── decisions_response.rs # Classification of one upstream answer; normalized success / error bodies
 │   │   └── decisions/
 │   │       ├── exchange.rs       # One provider attempt: body rewrite, send, timed body read, header pass-through
-│   │       └── reply.rs          # Client reply: proxy headers, JSON error shape, timing summary
-│   └── logging/                  # Optional chat logging into its own SQLite DB (proxy.logging)
-│       ├── mod.rs                # Module list; re-exports LoggingDb and friends
+│   │       └── reply.rs          # Client reply: proxy headers, JSON error shape, timing summary; completes the logging row
+│   └── logging/                  # Optional logging into its own SQLite DB (proxy.logging): completions chats + decisions requests
+│       ├── mod.rs                # Module list; re-exports LoggingDb and friends, incl. the decisions logging pair
 │       ├── capture.rs            # Request lifecycle: record on arrival, tee the stream, persist at the end
 │       ├── chat_match.rs         # Chat identity: canonical message forms, rolling prefix hashes
 │       ├── classify.rs           # Frontier-based classification: retry, continuation, branch, new chat
 │       ├── messages.rs           # Normalized `messages` rows for a chat's conversation
 │       ├── sse.rs                # Assembling assistant messages from SSE responses
-│       ├── schema.rs             # DDL, schema version stamping, open-time version guard
+│       ├── decisions.rs          # Decisions logging: `decision_requests` row on arrival, completed with the reply
+│       ├── decisions_tests.rs    # Unit tests for decisions.rs (in a sibling file to stay under 400 lines)
+│       ├── schema.rs             # DDL, schema version stamping, in-place upgrade of a stamped older version, open-time version guard
 │       └── db.rs                 # LoggingDb: connections, record_request transaction, queries
 ├── tests/
 │   ├── proxy_tests.rs            # E2E: proxy in front of local upstreams
@@ -105,9 +107,10 @@ packages/rhd_ai_proxy/
 │   ├── logging_tests.rs          # E2E: chat logging
 │   ├── decisions_tests.rs        # E2E: provider chain and failover of the Decisions endpoint
 │   ├── decisions_contract_tests.rs # E2E: Decisions client contract (validation, normalization, keys, paths)
+│   ├── decisions_logging_tests.rs  # E2E: the `decision_requests` row a request leaves; v2 → v3 upgrade
 │   └── decisions_support/
-│       └── mod.rs                # Shared harness: a scripted upstream and a proxy in front of it
-├── README.md                     # User docs: config, retry, rate limit, Decisions endpoint, chat logging
+│       └── mod.rs                # Shared harness: a scripted upstream and a proxy in front of it (optionally with logging)
+├── README.md                     # User docs: config, retry, rate limit, Decisions endpoint, chat + decisions logging
 └── proxy.example.yaml            # Annotated example config
 
 plugins/rhd_plugin_mcp/src/
@@ -136,5 +139,45 @@ frontend/src/lib/commands/
 
 frontend/src/lib/wasm/commands-parser/
 └── rhd_commands_parser_bg.wasm (+ JS glue) # Committed artifact; regenerate via mise run build-commands-wasm
+
+frontend-proxy/src/              # Dev-only viewer of the proxy's logging DB (memory/frontend/proxy-logs-viewer.md)
+├── App.svelte                   # Shell: header (title, tabs, Refresh), the chats layout or the Decisions view
+├── main.ts                      # Mounts App
+├── context.ts                   # Svelte context key for the ProxyLogsStore (get / set)
+├── global.css                   # Design tokens (colors, spacing, type scale)
+├── util/
+│   ├── async.ts                 # yieldPromise: typed `yield*` helper for generator flows
+│   └── mobxObservable.svelte.ts # Bridges a MobX read into Svelte reactivity (call at component init)
+├── server/                      # Vite plugin: read-only JSON API over the logging SQLite DB
+│   ├── index.ts                 # Plugin export
+│   ├── plugin.ts                # Logging-dir resolution (fail-fast) + the middleware plugin
+│   ├── db.ts                    # openLogsDb: read-only connection, schema version guard
+│   ├── fixture.ts               # Test fixture: the proxy's DDL (duplicated) + seed helpers
+│   ├── queries.ts               # SQL for chats / requests / decisions
+│   ├── routes.ts                # URL → route matching + handlers
+│   └── *.test.ts                # server.test.ts, queries.test.ts, decisions.test.ts
+├── lib/
+│   ├── api/
+│   │   ├── schemas.ts           # Zod schemas: the single server ↔ client contract
+│   │   ├── ProxyLogsApi.ts      # ProxyLogsApi interface, ApiError, defaultProxyLogsApi
+│   │   └── proxyLogsApiImpl.ts  # Fetch implementation
+│   ├── styles/common.module.css # Shared CSS-module classes (buttons, muted / error text, banners)
+│   └── components/              # One component + *Harness.svelte + *.test.ts each
+│       ├── ChatsList.svelte     # Sidebar: chat summaries
+│       ├── ChatDetailView.svelte# Conversation + index panel + scroll orchestration
+│       ├── ConversationView.svelte # Timeline of conversation turns
+│       ├── ConversationIndex.svelte # Index panel: the navigable skeleton of the turns
+│       ├── RequestTimeline.svelte  # Raw-request rows of a chat (collapsible)
+│       ├── RequestDetailView.svelte # Raw bodies of one request (drill-down)
+│       ├── RefreshButton.svelte # Header refresh
+│       ├── StatusMessage.svelte # Shared loading / error / empty display
+│       ├── RawBodyView.svelte   # Pretty-printed raw body
+│       ├── ViewerTabs.svelte    # Header tabs Chats | Decisions (controlled)
+│       ├── DecisionsView.svelte # Decisions tab: requests table + expandable detail rows
+│       └── DecisionDetailView.svelte # Raw request / response bodies of one decisions request
+└── stores/
+    ├── ProxyLogsStore.ts             # MobX root store (generator flows)
+    ├── ProxyLogsStore.test.ts        # Chats tab tests
+    └── ProxyLogsStoreDecisions.test.ts # Decisions tab tests
 
 ```

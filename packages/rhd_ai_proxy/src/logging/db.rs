@@ -38,7 +38,8 @@ pub enum LoggingError {
     Sqlite(#[from] rusqlite::Error),
     #[error(
         "logging database {path} has schema version {found}, this build writes \
-         version {expected}; delete or move the file to start fresh"
+         version {expected}; an unversioned database must be deleted or moved to start \
+         fresh, a newer one needs a newer rhd_ai_proxy"
     )]
     IncompatibleSchema {
         path: String,
@@ -49,7 +50,7 @@ pub enum LoggingError {
 
 /// Handle to the logging database. Cheap to share via `Arc`.
 pub struct LoggingDb {
-    conn: Mutex<Connection>,
+    pub(super) conn: Mutex<Connection>,
 }
 
 /// A request being logged, recorded when the request arrives (before forwarding).

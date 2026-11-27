@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -15,7 +16,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use rhd_ai_proxy::config::{Decisions, Proxy as ProxyConfig, Target};
+use rhd_ai_proxy::config::{Decisions, Logging, Proxy as ProxyConfig, Target};
+use rhd_ai_proxy::logging::DB_FILE_NAME;
 use rhd_ai_proxy::proxy::{build_router, ProxyState};
 
 // Named by the tests when they build providers.
@@ -188,13 +190,16 @@ pub fn decisions(timeout_secs: u64, providers: Vec<DecisionProvider>) -> Decisio
     }
 }
 
-/// Proxy in front of `target` with a decisions endpoint. `target_api_key`
-/// becomes `target.apiKey`.
-pub async fn spawn_proxy(
+/// Proxy in front of `target` with a decisions endpoint, logging into
+/// `logging_dir` when one is given. Returns its port and the logging database
+/// path. `target_api_key` becomes `target.apiKey`.
+pub async fn spawn_proxy_with_logging(
     target: String,
     target_api_key: Option<&str>,
     decisions: Decisions,
-) -> u16 {
+    logging_dir: Option<PathBuf>,
+) -> (u16, PathBuf) {
+    let db_path = logging_dir.clone().unwrap_or_default().join(DB_FILE_NAME);
     let config = ProxyConfig {
         port: 0,
         target: Target {
@@ -203,7 +208,7 @@ pub async fn spawn_proxy(
         },
         models: HashMap::new(),
         retry: None,
-        logging: None,
+        logging: logging_dir.map(|path| Logging { path }),
         max_concurrent_requests: None,
         rate_limit: None,
         decisions: Some(decisions),
@@ -214,7 +219,19 @@ pub async fn spawn_proxy(
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    port
+    (port, db_path)
+}
+
+/// Proxy in front of `target` with a decisions endpoint, without logging.
+/// `target_api_key` becomes `target.apiKey`.
+pub async fn spawn_proxy(
+    target: String,
+    target_api_key: Option<&str>,
+    decisions: Decisions,
+) -> u16 {
+    spawn_proxy_with_logging(target, target_api_key, decisions, None)
+        .await
+        .0
 }
 
 pub fn url(port: u16, path: &str) -> String {

@@ -54,6 +54,22 @@ CREATE TABLE IF NOT EXISTS messages (
     request_id   INTEGER NOT NULL REFERENCES requests(id),
     UNIQUE (chat_id, seq)
 );
+CREATE TABLE IF NOT EXISTS decision_requests (
+    id            INTEGER PRIMARY KEY,
+    ts            TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    model         TEXT,
+    status        INTEGER,
+    duration_ms   INTEGER,
+    error         TEXT,
+    provider      TEXT,
+    attempts      INTEGER,
+    state         TEXT,
+    questions     TEXT,
+    answers       TEXT,
+    request_body  BLOB NOT NULL,
+    response_body BLOB
+);
 CREATE INDEX IF NOT EXISTS idx_requests_chat ON requests(chat_id, id);
 `;
 
@@ -125,6 +141,62 @@ export function seedRequest(db: Database.Database, seed: SeedRequest): number {
       : Buffer.from(seed.responseBody, 'utf-8')
   );
   return requestId;
+}
+
+/** One seeded decisions request (schema v3 `decision_requests` row). */
+export interface SeedDecision {
+  ts?: string;
+  path?: string;
+  model?: string | null;
+  status?: number | null;
+  durationMs?: number | null;
+  /** `error.message` of a failed reply; null on success. */
+  error?: string | null;
+  provider?: string | null;
+  attempts?: number | null;
+  /**
+   * Stored as compact JSON text the way the proxy stores them
+   * (packages/rhd_ai_proxy/src/logging/decisions.rs); undefined and null stay NULL.
+   */
+  state?: unknown;
+  questions?: unknown;
+  answers?: unknown;
+  requestBody: string;
+  /** Null while the request is in flight. */
+  responseBody?: string | null;
+}
+
+/** Insert one decisions request row with its raw bodies; returns the row id. */
+export function seedDecision(db: Database.Database, seed: SeedDecision): number {
+  const jsonText = (value: unknown): string | null =>
+    value === undefined || value === null ? null : JSON.stringify(value);
+  const responseBody =
+    seed.responseBody === undefined || seed.responseBody === null
+      ? null
+      : Buffer.from(seed.responseBody, 'utf-8');
+  const info = db
+    .prepare(
+      `INSERT INTO decision_requests
+        (ts, path, model, status, duration_ms, error, provider, attempts,
+         state, questions, answers, request_body, response_body)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      seed.ts ?? new Date().toISOString(),
+      seed.path ?? '/decisions',
+      seed.model ?? null,
+      seed.status ?? null,
+      seed.durationMs ?? null,
+      seed.error ?? null,
+      seed.provider ?? null,
+      seed.attempts ?? null,
+      jsonText(seed.state),
+      jsonText(seed.questions),
+      jsonText(seed.answers),
+      Buffer.from(seed.requestBody, 'utf-8'),
+      responseBody
+    );
+  return Number(info.lastInsertRowid);
 }
 
 /** One seeded message row: the full message object plus row metadata. */

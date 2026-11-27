@@ -1,12 +1,21 @@
 import { makeAutoObservable } from 'mobx';
 import { ApiError } from '../lib/api/ProxyLogsApi.js';
 import type { ProxyLogsApi } from '../lib/api/ProxyLogsApi.js';
-import type { ChatDetail, ChatSummary, RequestDetail } from '../lib/api/schemas.js';
+import type {
+  ChatDetail,
+  ChatSummary,
+  DecisionDetail,
+  DecisionSummary,
+  RequestDetail
+} from '../lib/api/schemas.js';
 import { yieldPromise } from '../util/async.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** The two views of the viewer, switched by the header tabs. */
+export type ViewerView = 'chats' | 'decisions';
 
 /**
  * Root store of the proxy-logs viewer.
@@ -18,6 +27,10 @@ function errorMessage(error: unknown): string {
  */
 export class ProxyLogsStore {
   #api: ProxyLogsApi;
+
+  // ---- view -------------------------------------------------------------
+  /** Which tab is shown. The chat selection survives a switch to Decisions. */
+  activeView: ViewerView = 'chats';
 
   // ---- chats list area -------------------------------------------------
   /** Raw chat list as served (already updated_at DESC). Public for MobX. */
@@ -41,6 +54,16 @@ export class ProxyLogsStore {
    */
   openRequestAnchor: number | 'tail' | null = null;
 
+  // ---- decisions area ---------------------------------------------------
+  /** Logged decisions requests as served (already newest first). Public for MobX. */
+  _decisions: DecisionSummary[] = [];
+  /** True once the list has been loaded successfully. */
+  decisionsLoaded: boolean = false;
+  decisionsLoading: boolean = false;
+  decisionsError: string | null = null;
+  selectedDecisionId: number | null = null;
+  decisionDetail: DecisionDetail | null = null;
+
   // ---- refresh ----------------------------------------------------------
   refreshing: boolean = false;
 
@@ -55,6 +78,14 @@ export class ProxyLogsStore {
 
   get hasChats(): boolean {
     return this._chats.length > 0;
+  }
+
+  get decisions(): DecisionSummary[] {
+    return this._decisions;
+  }
+
+  get hasDecisions(): boolean {
+    return this._decisions.length > 0;
   }
 
   /** Summary of the selected chat, or null when it is no longer in the list. */
@@ -129,48 +160,124 @@ export class ProxyLogsStore {
     this.openRequestAnchor = null;
   }
 
+  /** Switch the tab. The decisions list is loaded the first time it is shown. */
+  setView(view: ViewerView): void {
+    this.activeView = view;
+    if (view === 'decisions' && !this.decisionsLoaded && !this.decisionsLoading) {
+      void this.loadDecisions();
+    }
+  }
+
+  /** Load the decisions list (first load; the refresh button uses refresh()). */
+  *loadDecisions(): Generator<unknown, void, unknown> {
+    this.decisionsLoading = true;
+    this.decisionsError = null;
+    try {
+      const result = yield* yieldPromise(this.#api.listDecisions());
+      this._decisions = result.decisions;
+      this.decisionsLoaded = true;
+    } catch (error) {
+      this.decisionsError = errorMessage(error);
+    } finally {
+      this.decisionsLoading = false;
+    }
+  }
+
+  /**
+   * Open one decision's raw detail below its row. The fetched detail is
+   * applied only if the selection still targets this decision — a close or
+   * re-target mid-flight must not resurrect a zombie detail.
+   */
+  *openDecision(decisionId: number): Generator<unknown, void, unknown> {
+    this.selectedDecisionId = decisionId;
+    this.decisionDetail = null;
+    try {
+      const detail = yield* yieldPromise(this.#api.getDecisionDetail(decisionId));
+      if (this.selectedDecisionId === decisionId) {
+        this.decisionDetail = detail;
+      }
+    } catch (error) {
+      this.decisionsError = errorMessage(error);
+    }
+  }
+
+  /** Close the open decision detail (does not touch the lists or the chat selection). */
+  closeDecision(): void {
+    this.selectedDecisionId = null;
+    this.decisionDetail = null;
+  }
+
   /**
    * Refresh button: re-fetch everything currently visible, preserving the
-   * selection. A selected chat that no longer exists after the refresh clears
-   * the selection (same for a selected request missing from the refreshed
-   * chat detail).
+   * selections. The chats and the decisions parts are independent: each
+   * reports its failure in its own error field and neither blocks the other.
+   * A selection that no longer exists after the refresh is cleared (a 404
+   * mid-refresh counts as vanished, not as an error).
    */
   *refresh(): Generator<unknown, void, unknown> {
     this.refreshing = true;
-    this.chatsError = null;
     try {
-      const result = yield* yieldPromise(this.#api.listChats());
-      this._chats = result.chats;
+      this.chatsError = null;
+      try {
+        const result = yield* yieldPromise(this.#api.listChats());
+        this._chats = result.chats;
 
-      if (this.selectedChatId !== null) {
-        const stillExists = this._chats.some((chat) => chat.id === this.selectedChatId);
-        if (!stillExists) {
+        if (this.selectedChatId !== null) {
+          const stillExists = this._chats.some((chat) => chat.id === this.selectedChatId);
+          if (!stillExists) {
+            this.clearSelection();
+          } else {
+            const detail = yield* yieldPromise(this.#api.getChatDetail(this.selectedChatId));
+            this.chatDetail = detail;
+            this.detailError = null;
+          }
+        }
+
+        if (this.selectedRequestId !== null) {
+          const stillPresent =
+            this.chatDetail?.requests.some((r) => r.id === this.selectedRequestId) ?? false;
+          if (!stillPresent) {
+            this.closeRequest();
+          } else {
+            this.requestDetail = yield* yieldPromise(
+              this.#api.getRequestDetail(this.selectedRequestId)
+            );
+          }
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
           this.clearSelection();
         } else {
-          const detail = yield* yieldPromise(this.#api.getChatDetail(this.selectedChatId));
-          this.chatDetail = detail;
-          this.detailError = null;
+          this.chatsError = errorMessage(error);
         }
       }
 
-      if (this.selectedRequestId !== null) {
-        const stillPresent =
-          this.chatDetail?.requests.some((r) => r.id === this.selectedRequestId) ?? false;
-        if (!stillPresent) {
-          this.closeRequest();
-        } else {
-          this.requestDetail = yield* yieldPromise(
-            this.#api.getRequestDetail(this.selectedRequestId)
-          );
+      // The decisions list is reloaded once it has been loaded; a selection
+      // missing from the refreshed list is closed, else its detail is refetched.
+      if (this.decisionsLoaded) {
+        this.decisionsError = null;
+        try {
+          const result = yield* yieldPromise(this.#api.listDecisions());
+          this._decisions = result.decisions;
+          if (this.selectedDecisionId !== null) {
+            const stillExists = this._decisions.some(
+              (decision) => decision.id === this.selectedDecisionId
+            );
+            if (!stillExists) {
+              this.closeDecision();
+            } else {
+              this.decisionDetail = yield* yieldPromise(
+                this.#api.getDecisionDetail(this.selectedDecisionId)
+              );
+            }
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) {
+            this.closeDecision();
+          } else {
+            this.decisionsError = errorMessage(error);
+          }
         }
-      }
-    } catch (error) {
-      // A 404 mid-refresh means the selection vanished server-side; treat as
-      // a selection change, not an error banner.
-      if (error instanceof ApiError && error.status === 404) {
-        this.clearSelection();
-      } else {
-        this.chatsError = errorMessage(error);
       }
     } finally {
       this.refreshing = false;

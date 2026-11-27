@@ -3,9 +3,17 @@ import {
   ApiErrorSchema,
   ChatDetailSchema,
   ChatsResponseSchema,
+  DecisionDetailSchema,
+  DecisionsResponseSchema,
   RequestDetailSchema
 } from './schemas.js';
-import type { ChatDetail, ChatsResponse, RequestDetail } from './schemas.js';
+import type {
+  ChatDetail,
+  ChatsResponse,
+  DecisionDetail,
+  DecisionsResponse,
+  RequestDetail
+} from './schemas.js';
 
 /** API failure with the HTTP status (0 = network/dev-server unreachable). */
 export class ApiError extends Error {
@@ -58,4 +66,12 @@ export function getChatDetail(chatId: number): Promise<ChatDetail> {
 
 export function getRequestDetail(requestId: number): Promise<RequestDetail> {
   return fetchJson(`/api/requests/${requestId}`, RequestDetailSchema);
+}
+
+export function listDecisions(): Promise<DecisionsResponse> {
+  return fetchJson('/api/decisions', DecisionsResponseSchema);
+}
+
+export function getDecisionDetail(decisionId: number): Promise<DecisionDetail> {
+  return fetchJson(`/api/decisions/${decisionId}`, DecisionDetailSchema);
 }

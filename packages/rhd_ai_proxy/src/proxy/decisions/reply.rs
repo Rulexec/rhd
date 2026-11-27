@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::super::decisions_response::{normalized_error, proxy_error, AttemptOutcome};
 use super::super::upstream::millis;
 use super::exchange::Attempt;
+use crate::logging::decisions::{finish_decision_logging, DecisionLog};
 use crate::timing::ExchangeTimings;
 
 const PROVIDER_HEADER: &str = "x-ai-proxy-provider";
@@ -105,8 +106,9 @@ pub(super) fn failure_reply(
 
 /// `400`/`404`/`500` exit before any provider is tried. `reason` is logged;
 /// `message` goes to the client only, since it may echo request content.
-pub(super) fn reject(
+pub(super) async fn reject(
     timings: &ExchangeTimings,
+    log: Option<DecisionLog>,
     status: StatusCode,
     reason: &'static str,
     message: &str,
@@ -117,14 +119,18 @@ pub(super) fn reject(
         "decisions request rejected"
     );
     let reply = Reply::own(status, message);
-    respond(reply, 0, timings)
+    respond(reply, 0, timings, log).await
 }
 
 /// Adds the proxy headers, records the attempt count and emits the timing
-/// summary — the single exit of every decisions response.
-pub(super) fn respond(reply: Reply, attempts: u32, timings: &ExchangeTimings) -> Response {
-    timings.overwrite_attempts(attempts);
-    timings.emit_summary();
+/// summary — the single exit of every decisions response. With a `log`, the
+/// row is completed with the serialized reply right before that bookkeeping.
+pub(super) async fn respond(
+    reply: Reply,
+    attempts: u32,
+    timings: &ExchangeTimings,
+    log: Option<DecisionLog>,
+) -> Response {
     let (status, body) = match serde_json::to_vec(&reply.body) {
         Ok(body) => (reply.status, body),
         Err(err) => {
@@ -134,6 +140,11 @@ pub(super) fn respond(reply: Reply, attempts: u32, timings: &ExchangeTimings) ->
             (status, fallback.to_string().into_bytes())
         }
     };
+    // The row shows what the client gets, the 500 fallback included.
+    finish_decision_logging(log, status.as_u16(), &body, reply.provider.as_deref(), attempts)
+        .await;
+    timings.overwrite_attempts(attempts);
+    timings.emit_summary();
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")

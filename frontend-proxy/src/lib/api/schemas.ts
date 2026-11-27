@@ -109,6 +109,52 @@ export const ChatsResponseSchema = z.object({
 });
 export type ChatsResponse = z.infer<typeof ChatsResponseSchema>;
 
+/**
+ * One logged decisions request (decision_requests table row, schema v3, no
+ * bodies). `state`, `questions` and `answers` arrive as parsed JSON, not
+ * stored text; each is null when the proxy stored NULL.
+ */
+export const DecisionSummarySchema = z.object({
+  id: z.number().int(),
+  ts: z.string(),
+  path: z.string(),
+  /** The client's `model` as requested: the anyModel alias or a listed model. */
+  model: z.string().nullable(),
+  /** HTTP status sent to the client; null while the request is in flight. */
+  status: z.number().int().nullable(),
+  durationMs: z.number().int().nullable(),
+  /** `error.message` of a failed reply; null on success. */
+  error: z.string().nullable(),
+  /** The provider that answered; null when none did. */
+  provider: z.string().nullable(),
+  /** Providers tried; 0 when the proxy rejected the request. */
+  attempts: z.number().int().nullable(),
+  /** The request's `state`: a string, or an array mixing text with media parts. */
+  state: z.unknown(),
+  /** The request's `questions`: question key → question. */
+  questions: z.unknown(),
+  /** The reply's `answers`: question key → answer. */
+  answers: z.unknown()
+});
+export type DecisionSummary = z.infer<typeof DecisionSummarySchema>;
+
+/** GET /api/decisions response. */
+export const DecisionsResponseSchema = z.object({
+  /** Newest first (ORDER BY id DESC). */
+  decisions: z.array(DecisionSummarySchema)
+});
+export type DecisionsResponse = z.infer<typeof DecisionsResponseSchema>;
+
+/** GET /api/decisions/:id response. */
+export const DecisionDetailSchema = z.object({
+  summary: DecisionSummarySchema,
+  /** Raw request body (exactly as received) as UTF-8 text, lossy on invalid bytes. */
+  requestBody: z.string(),
+  /** Raw JSON reply (exactly as sent) as UTF-8 text; null while in flight. */
+  responseBody: z.string().nullable()
+});
+export type DecisionDetail = z.infer<typeof DecisionDetailSchema>;
+
 /** Error envelope for 404/500 responses. */
 export const ApiErrorSchema = z.object({
   error: z.string()

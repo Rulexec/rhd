@@ -14,7 +14,11 @@ import {
 } from '../lib/api/schemas.js';
 import { createFixtureDb, seedChat, seedRequest, type FixtureDb } from './fixture.js';
 import { createApiMiddleware, matchApiRoute } from './routes.js';
-import { closeLogsDb, openLogsDb } from './db.js';
+import {
+  closeLogsDb,
+  EXPECTED_LOGGING_SCHEMA_VERSION,
+  openLogsDb
+} from './db.js';
 import { resolveLogsDir } from './plugin.js';
 
 /** Fixtures created during a test, torn down in afterEach. */
@@ -186,21 +190,38 @@ describe('openLogsDb', () => {
 
       expect(() => openLogsDb(dir)).toThrow(/schema version 0/);
       expect(() => openLogsDb(dir)).toThrow(dbFile);
+      // An unversioned file is not upgraded by the proxy either: start fresh.
+      expect(() => openLogsDb(dir)).toThrow(/delete or move the file/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
+  it('rejects a v2 database and names the in-place upgrade', () => {
+    const fixture = newFixture();
+    // Shape a v2 database: no decision_requests table, version stamped 2.
+    fixture.db.exec('DROP TABLE decision_requests');
+    fixture.db.pragma('user_version = 2');
+
+    expect(() => openLogsDb(fixture.dir)).toThrow(/schema version 2/);
+    expect(() => openLogsDb(fixture.dir)).toThrow(fixture.dir);
+    expect(() => openLogsDb(fixture.dir)).toThrow(/upgrades an older database in place/);
+  });
+
   it('rejects a database stamped with a newer schema version', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-proxy-v3-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-proxy-newer-'));
     try {
       const dbFile = path.join(dir, 'chats.sqlite3');
+      const newer = EXPECTED_LOGGING_SCHEMA_VERSION + 1;
       const db = new Database(dbFile);
-      db.pragma('user_version = 3');
+      db.pragma(`user_version = ${newer}`);
       db.close();
 
-      expect(() => openLogsDb(dir)).toThrow(/schema version 3/);
-      expect(() => openLogsDb(dir)).toThrow(/delete or move/);
+      expect(() => openLogsDb(dir)).toThrow(new RegExp(`schema version ${newer}`));
+      expect(() => openLogsDb(dir)).toThrow(dbFile);
+      // A newer database must be read by a newer viewer, never deleted.
+      expect(() => openLogsDb(dir)).toThrow(/update this viewer/);
+      expect(() => openLogsDb(dir)).toThrow(/Do not delete the file/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

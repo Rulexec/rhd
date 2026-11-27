@@ -4,8 +4,9 @@ A small utility binary (not part of the core product): an OpenAI-compatible reve
 forwards requests to a target provider and injects per-model `extraBody` fields into completion
 requests. Streaming (SSE) responses are piped through unchanged. Optional limits cap the request
 rate and the number of concurrent requests — the excess is queued — with a reactive backoff when
-the provider answers `429`. An optional `logging` section records every completions chat into a
-SQLite database for inspection and debugging.
+the provider answers `429`. An optional `logging` section records every completions chat — and, with
+the Decisions endpoint on, every Decisions request — into a SQLite database for inspection and
+debugging.
 
 ## What it does
 
@@ -27,7 +28,8 @@ SQLite database for inspection and debugging.
       JSON object, and its `model` matches a key in `proxy.models`, the model's `extraBody` keys are
       merged into the **top level** of the request body.
     - When `proxy.logging` is configured, completions requests are recorded into a SQLite
-      database (see [Chat logging](#chat-logging)).
+      database (see [Chat logging](#chat-logging)), and so is every request served by the
+      Decisions endpoint (see [Decisions requests](#decisions-requests)).
     - When `proxy.decisions` is configured, `POST` on each of its paths is served by the Decisions
       endpoint instead, with provider fallback (see [Decisions endpoint](#decisions-endpoint)).
 3. Pipes the upstream response (status, headers, raw byte stream) back to the client, so SSE
@@ -70,7 +72,8 @@ proxy:
   rateLimit:
     requests: 10
     perSeconds: 1
-  # Optional: record every completions chat into a SQLite database.
+  # Optional: record every completions chat, and every Decisions request, into a
+  # SQLite database.
   logging:
     path: ./proxy-logs
   # Optional: a POST endpoint for Decisions-shaped requests, served by a
@@ -233,10 +236,11 @@ with the final outcome); they show up in `tracing` and in the timing summary
 
 With `proxy.decisions` configured, the proxy also serves **Decisions**-shaped requests: the client
 sends `model`, `state` and typed `questions` and gets back one JSON document with typed `answers`
-and their probabilities — no `messages`, no streaming, nothing recorded in chat logging. `POST` on
-each `decisions.paths` entry (default `/decisions`) is routed there; other methods on those paths
-get `405`; everything else, `/v1/chat/completions` included, still goes through the catch-all. Only
-the top-level `model` is rewritten for the upstream — every other field (`session_id`, `user`,
+and their probabilities — no `messages`, no streaming. With `proxy.logging` on, each request is also
+recorded in the logging database, one row per request (see [Decisions requests](#decisions-requests)).
+`POST` on each `decisions.paths` entry (default `/decisions`) is routed there; other methods on those
+paths get `405`; everything else, `/v1/chat/completions` included, still goes through the catch-all.
+Only the top-level `model` is rewritten for the upstream — every other field (`session_id`, `user`,
 `assets`, …) is passed on as sent.
 
 | Request `model` | Providers tried, in order |
@@ -296,7 +300,9 @@ curl -N http://127.0.0.1:1234/v1/chat/completions \
 With `proxy.logging` configured, the proxy records every completions request (any request whose
 body is a JSON object with a non-empty `messages` array) into `chats.sqlite3` inside the given
 folder. The goal is debugging: see which chats passed through and exactly what the harness sent
-and received. Non-completions traffic (e.g. `GET /v1/models`, embeddings) is not logged.
+and received. Requests served by the Decisions endpoint are logged as well, one row per request in
+`decision_requests` (see [Decisions requests](#decisions-requests)). Other traffic (e.g.
+`GET /v1/models`, embeddings) is not logged.
 
 ### Chat identity
 
@@ -328,8 +334,18 @@ Content-only identification has inherent limits:
 
 ### Schema
 
-Schema version 2 (stamped in `PRAGMA user_version`). Opening a database with a different version
-fails at startup with instructions to delete or move the file — there is no in-place migration.
+Schema version 3 (stamped in `PRAGMA user_version`). A database stamped with an older version is
+**upgraded in place** when the proxy opens it: the schema is re-applied and the new version stamped.
+That is safe because every statement is `CREATE … IF NOT EXISTS` — existing tables are left alone
+and only what is missing is created (version 3 added `decision_requests`; version 2 had introduced
+`prefix_hashes.len` and `messages`). Upgrades are additive only; nothing existing is ever altered.
+Two kinds of database are still rejected at startup: an unversioned file from before versioning
+(v1), which must be deleted or moved to start fresh, and a database written by a newer `rhd_ai_proxy`,
+which needs that newer build — do not delete it.
+
+Both rejections surface as `Error: Logging(IncompatibleSchema { path, found, expected })`, so the
+direction is the two versions: `found: 0` is an unversioned file, `found` above `expected` a newer
+database, `found` between 1 and 2 should not occur (it is upgraded instead).
 
 | Table | Contents |
 |-------|----------|
@@ -338,6 +354,7 @@ fails at startup with instructions to delete or move the file — there is no in
 | `requests` | one row per logged request: `chat_id`, `ts`, `method`, `path`, `model`, `stream`, `status`, `duration_ms`, `error`, `response_assembled` |
 | `raw` | `request_body` (original bytes **before** `extraBody` injection) and `response_body` (full raw response; for streaming, the concatenated SSE bytes) |
 | `messages` | normalized per-chat conversation, one row per message: `seq`, `role`, `message_json` (full canonical message), `content`, `tool_calls`, `tool_call_id`, `name`, `source` (`history`/`response`), `request_id` |
+| `decision_requests` | one row per request served by the Decisions endpoint: `ts`, `path`, `model`, `status`, `duration_ms`, `error`, `provider`, `attempts`, `state`, `questions`, `answers`, `request_body`, `response_body` |
 
 `response_assembled` holds the assistant message reconstructed from the exchange: parsed SSE
 deltas (content, tool calls, finish reason) for streams, or `choices[0].message` for JSON
@@ -401,6 +418,37 @@ SELECT response_body FROM raw WHERE request_id = 7;
 
 -- Requests that never completed (proxy stopped or upstream failed)
 SELECT * FROM requests WHERE status IS NULL OR error IS NOT NULL;
+```
+
+### Decisions requests
+
+With `proxy.logging` and `proxy.decisions` both configured, every `POST` on a decisions path leaves
+one row in `decision_requests`. The row is inserted as soon as the request body has been read —
+before validation and forwarding — and completed with the reply when the response is returned, so
+no request that reached the proxy is lost:
+
+- **Logged once the body is readable:** successes, a provider chain that ran out of answers, and
+  requests the proxy rejects itself (`400` invalid body, `404` unknown model — with `attempts` `0`).
+  A body that cannot be read (over the size limit, broken stream) leaves no row.
+- **In flight:** `status` is `NULL` from arrival until the reply. A row with `status IS NULL` is a
+  request being served — or one whose reply was never written because the proxy stopped.
+- **One row per request, not per attempt:** `provider` names the provider that answered (`NULL`
+  when none did) and `attempts` counts the providers tried. The outcome of a single attempt is not
+  stored; the `decisions attempt failed` log lines have it.
+- **Projections:** `state` and `questions` are the request's fields as compact JSON text (`NULL`
+  when absent or `null`, kept in whatever shape they came); `answers` is the reply's `answers`
+  object and `error` its `error.message` on a failed reply.
+- **Raw bodies:** `request_body` is the request exactly as received, `response_body` the JSON reply
+  exactly as sent. `duration_ms` covers the whole exchange, arrival to reply.
+
+The two commits per request (arrival and reply) share the completions database and its rules: both
+are awaited before the response is returned, and both are best-effort — a database failure is a
+`tracing` warning and never affects the response.
+
+```sql
+-- The latest decisions requests, newest first
+SELECT id, ts, model, status, provider, attempts, duration_ms, error, answers
+FROM decision_requests ORDER BY id DESC LIMIT 20;
 ```
 
 There is a small web viewer: [`frontend-proxy`](../../frontend-proxy/README.md).
@@ -479,3 +527,7 @@ falling back on `4xx`, `5xx`, a timeout, an unreachable provider and a `2xx` wit
 remembered `4xx`; `502`/`504` once every provider failed; a specific model never falling back) and
 the client contract (request validation, envelope unwrapping, per-provider keys, origin-relative
 paths, several configured routes with `405`, and completions still going through the catch-all).
+Decisions logging tests (`tests/decisions_logging_tests.rs`) cover the row a request leaves (its
+fields, both raw bodies, a fallback, an exhausted chain, rejections with `0` attempts, a request
+visible while in flight), the isolation between the completions and the decisions tables, and the
+in-place upgrade of a version 2 database (plus the rejection of a newer one).

@@ -3,6 +3,8 @@ import type {
   ChatDetail,
   ChatSummary,
   ConversationTurn,
+  DecisionDetail,
+  DecisionSummary,
   RequestDetail,
   RequestSummary
 } from '../lib/api/schemas.js';
@@ -41,6 +43,32 @@ interface RequestDetailRow extends RequestRow {
   response_assembled: string | null;
 }
 
+/** One `decision_requests` row without the raw bodies. */
+interface DecisionRow {
+  id: number;
+  ts: string;
+  path: string;
+  model: string | null;
+  status: number | null;
+  duration_ms: number | null;
+  error: string | null;
+  provider: string | null;
+  attempts: number | null;
+  state: string | null;
+  questions: string | null;
+  answers: string | null;
+}
+
+interface DecisionDetailRow extends DecisionRow {
+  request_body: Uint8Array;
+  response_body: Uint8Array | null;
+}
+
+/** The summary columns of a decisions request, without its raw bodies. */
+const DECISION_SUMMARY_COLUMNS = `
+  id, ts, path, model, status, duration_ms, error, provider, attempts, state, questions, answers
+`;
+
 function toChatSummary(row: ChatRow): ChatSummary {
   return {
     id: row.id,
@@ -70,6 +98,23 @@ function toRequestSummary(row: RequestRow): RequestSummary {
 
 function blobToText(bytes: Uint8Array | null): string | null {
   return bytes === null ? null : Buffer.from(bytes).toString('utf-8');
+}
+
+function toDecisionSummary(row: DecisionRow): DecisionSummary {
+  return {
+    id: row.id,
+    ts: row.ts,
+    path: row.path,
+    model: row.model,
+    status: row.status,
+    durationMs: row.duration_ms,
+    error: row.error,
+    provider: row.provider,
+    attempts: row.attempts,
+    state: parseJsonText(row.state),
+    questions: parseJsonText(row.questions),
+    answers: parseJsonText(row.answers)
+  };
 }
 
 /**
@@ -220,5 +265,37 @@ export function getRequestDetail(db: Database.Database, requestId: number): Requ
     requestBody: blobToText(row.request_body)!,
     responseBody: blobToText(row.response_body),
     responseAssembled: row.response_assembled
+  };
+}
+
+/** Logged decisions requests, newest first, without the raw bodies. */
+export function listDecisions(db: Database.Database): DecisionSummary[] {
+  return db
+    .prepare(
+      `SELECT ${DECISION_SUMMARY_COLUMNS}
+       FROM decision_requests
+       ORDER BY id DESC`
+    )
+    .all()
+    .map((row) => toDecisionSummary(row as DecisionRow));
+}
+
+/** One decisions request with its raw bodies as UTF-8 text. Null when it does not exist. */
+export function getDecisionDetail(db: Database.Database, decisionId: number): DecisionDetail | null {
+  const row = db
+    .prepare(
+      `SELECT ${DECISION_SUMMARY_COLUMNS}, request_body, response_body
+       FROM decision_requests
+       WHERE id = ?`
+    )
+    .get(decisionId) as DecisionDetailRow | undefined;
+
+  if (!row) {
+    return null;
+  }
+  return {
+    summary: toDecisionSummary(row),
+    requestBody: blobToText(row.request_body)!,
+    responseBody: blobToText(row.response_body)
   };
 }

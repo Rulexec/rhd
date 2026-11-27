@@ -1,20 +1,39 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Connect } from 'vite';
-import { ChatsResponseSchema, ChatDetailSchema, RequestDetailSchema } from '../lib/api/schemas.js';
+import {
+  ChatDetailSchema,
+  ChatsResponseSchema,
+  DecisionDetailSchema,
+  DecisionsResponseSchema,
+  RequestDetailSchema
+} from '../lib/api/schemas.js';
 import type { LogsDb } from './db.js';
-import { getChatDetail, getRequestDetail, listChats } from './queries.js';
+import {
+  getChatDetail,
+  getDecisionDetail,
+  getRequestDetail,
+  listChats,
+  listDecisions
+} from './queries.js';
+
+/** One matched API route, with the id a detail route extracted from the path. */
+export type ApiRoute =
+  | { route: 'chats' }
+  | { route: 'chat-detail'; chatId: number }
+  | { route: 'request-detail'; requestId: number }
+  | { route: 'decisions' }
+  | { route: 'decision-detail'; decisionId: number };
 
 /**
  * Pure route matcher, separated for unit testing.
- * Returns the extracted numeric id for detail routes, null for /api/chats, and
- * undefined when the path matches no route.
+ * Returns undefined when the path matches no route.
  */
-export function matchApiRoute(
-  pathname: string
-): { route: 'chats' } | { route: 'chat-detail'; chatId: number } |
-    { route: 'request-detail'; requestId: number } | undefined {
+export function matchApiRoute(pathname: string): ApiRoute | undefined {
   if (pathname === '/api/chats') {
     return { route: 'chats' };
+  }
+  if (pathname === '/api/decisions') {
+    return { route: 'decisions' };
   }
   let match = /^\/api\/chats\/(\d+)$/.exec(pathname);
   if (match) {
@@ -23,6 +42,10 @@ export function matchApiRoute(
   match = /^\/api\/requests\/(\d+)$/.exec(pathname);
   if (match) {
     return { route: 'request-detail', requestId: Number(match[1]) };
+  }
+  match = /^\/api\/decisions\/(\d+)$/.exec(pathname);
+  if (match) {
+    return { route: 'decision-detail', decisionId: Number(match[1]) };
   }
   return undefined;
 }
@@ -81,6 +104,18 @@ export function createApiMiddleware(db: LogsDb): Connect.NextHandleFunction {
             sendError(res, 404, `request ${matched.requestId} not found`);
           } else {
             sendJson(res, 200, RequestDetailSchema.parse(detail));
+          }
+          break;
+        }
+        case 'decisions':
+          sendJson(res, 200, DecisionsResponseSchema.parse({ decisions: listDecisions(db.raw) }));
+          break;
+        case 'decision-detail': {
+          const detail = getDecisionDetail(db.raw, matched.decisionId);
+          if (detail === null) {
+            sendError(res, 404, `decision ${matched.decisionId} not found`);
+          } else {
+            sendJson(res, 200, DecisionDetailSchema.parse(detail));
           }
           break;
         }
