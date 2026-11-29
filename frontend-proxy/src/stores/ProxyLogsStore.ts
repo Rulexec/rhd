@@ -1,6 +1,7 @@
 import { makeAutoObservable } from 'mobx';
 import { ApiError } from '../lib/api/ProxyLogsApi.js';
 import type { ProxyLogsApi } from '../lib/api/ProxyLogsApi.js';
+import { DECISIONS_PAGE_SIZE } from '../lib/api/schemas.js';
 import type {
   ChatDetail,
   ChatSummary,
@@ -8,6 +9,8 @@ import type {
   DecisionSummary,
   RequestDetail
 } from '../lib/api/schemas.js';
+import { fetchDecisionPages } from './decisionsPaging.js';
+import type { DecisionsListState } from './decisionsPaging.js';
 import { yieldPromise } from '../util/async.js';
 
 function errorMessage(error: unknown): string {
@@ -55,12 +58,29 @@ export class ProxyLogsStore {
   openRequestAnchor: number | 'tail' | null = null;
 
   // ---- decisions area ---------------------------------------------------
-  /** Logged decisions requests as served (already newest first). Public for MobX. */
+  /**
+   * Rows of the decisions list on screen, as served (already newest first):
+   * the first page plus every page loaded since. Older rows are loaded on
+   * demand (loadMoreDecisions). Public for MobX.
+   */
   _decisions: DecisionSummary[] = [];
   /** True once the list has been loaded successfully. */
   decisionsLoaded: boolean = false;
   decisionsLoading: boolean = false;
+  /** Failure of the list itself (first load or refresh) — shown in place of the table. */
   decisionsError: string | null = null;
+  /** Keyset cursor: the id to fetch older rows before. Null once the list ended. */
+  decisionsCursor: number | null = null;
+  /** Logged requests in total, as served with the last page. */
+  decisionsTotal: number | null = null;
+  decisionsLoadingMore: boolean = false;
+  /** Failure of a "load more" — shown under the list; the rows on screen stay. */
+  decisionsLoadMoreError: string | null = null;
+  /**
+   * Bumped whenever the list is replaced from its top (first load, refresh).
+   * A "load more" in flight then was fetched against the old list and is dropped.
+   */
+  #decisionsEpoch = 0;
   selectedDecisionId: number | null = null;
   decisionDetail: DecisionDetail | null = null;
 
@@ -86,6 +106,18 @@ export class ProxyLogsStore {
 
   get hasDecisions(): boolean {
     return this._decisions.length > 0;
+  }
+
+  /** True while older rows than the ones on screen are left to load. */
+  get hasMoreDecisions(): boolean {
+    return this.decisionsCursor !== null;
+  }
+
+  /** Apply a fetched list: the rows on screen plus where the next page starts. */
+  private applyDecisionsList(list: DecisionsListState): void {
+    this._decisions = list.decisions;
+    this.decisionsCursor = list.nextBefore;
+    this.decisionsTotal = list.total;
   }
 
   /** Summary of the selected chat, or null when it is no longer in the list. */
@@ -168,18 +200,61 @@ export class ProxyLogsStore {
     }
   }
 
-  /** Load the decisions list (first load; the refresh button uses refresh()). */
+  /** Load the first page of the decisions list (the refresh button uses refresh()). */
   *loadDecisions(): Generator<unknown, void, unknown> {
     this.decisionsLoading = true;
     this.decisionsError = null;
+    this.decisionsLoadMoreError = null;
+    const epoch = ++this.#decisionsEpoch;
     try {
-      const result = yield* yieldPromise(this.#api.listDecisions());
-      this._decisions = result.decisions;
+      const result = yield* fetchDecisionPages(this.#api, DECISIONS_PAGE_SIZE);
+      if (epoch !== this.#decisionsEpoch) {
+        return;
+      }
+      this.applyDecisionsList(result);
       this.decisionsLoaded = true;
     } catch (error) {
-      this.decisionsError = errorMessage(error);
+      if (epoch === this.#decisionsEpoch) {
+        this.decisionsError = errorMessage(error);
+      }
     } finally {
       this.decisionsLoading = false;
+    }
+  }
+
+  /**
+   * Load the next page of decisions requests and append it. A no-op unless
+   * the list is loaded with rows left. A failure keeps the rows on screen and
+   * lands in decisionsLoadMoreError, unlike a failure of the list itself.
+   */
+  *loadMoreDecisions(): Generator<unknown, void, unknown> {
+    if (!this.decisionsLoaded || this.decisionsLoading || this.decisionsLoadingMore) {
+      return;
+    }
+    if (this.decisionsCursor === null) {
+      return;
+    }
+    const epoch = this.#decisionsEpoch;
+    const before = this.decisionsCursor;
+    this.decisionsLoadingMore = true;
+    this.decisionsLoadMoreError = null;
+    try {
+      const page = yield* yieldPromise(this.#api.listDecisions({ limit: DECISIONS_PAGE_SIZE, before }));
+      // A refresh replaced the list mid-flight: this page was fetched against the old one.
+      if (epoch !== this.#decisionsEpoch) {
+        return;
+      }
+      this.applyDecisionsList({
+        decisions: [...this._decisions, ...page.decisions],
+        nextBefore: page.nextBefore,
+        total: page.total
+      });
+    } catch (error) {
+      if (epoch === this.#decisionsEpoch) {
+        this.decisionsLoadMoreError = errorMessage(error);
+      }
+    } finally {
+      this.decisionsLoadingMore = false;
     }
   }
 
@@ -252,13 +327,16 @@ export class ProxyLogsStore {
         }
       }
 
-      // The decisions list is reloaded once it has been loaded; a selection
-      // missing from the refreshed list is closed, else its detail is refetched.
+      // The decisions list is reloaded once it has been loaded — as many rows
+      // as are on screen; a selection missing from the refreshed list is
+      // closed, else its detail is refetched.
       if (this.decisionsLoaded) {
         this.decisionsError = null;
+        this.decisionsLoadMoreError = null;
         try {
-          const result = yield* yieldPromise(this.#api.listDecisions());
-          this._decisions = result.decisions;
+          const result = yield* fetchDecisionPages(this.#api, this._decisions.length);
+          this.#decisionsEpoch++;
+          this.applyDecisionsList(result);
           if (this.selectedDecisionId !== null) {
             const stillExists = this._decisions.some(
               (decision) => decision.id === this.selectedDecisionId

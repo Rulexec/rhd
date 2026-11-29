@@ -74,12 +74,18 @@ Relative paths resolve against `frontend-proxy/` (npm runs the dev script there)
   endpoint, newest first, in a table — **Request** (`#id`, time, path, requested `model`),
   **Status** (HTTP code, the provider that answered, attempts, duration), **State**, **Questions**
   and **Results** (the reply's `answers`), each as pretty JSON; a string `state` is shown as plain
-  text. A request still being served shows ⏳; a failed one shows its status in red and the reply's
+  text, in the same height-capped, internally scrolling container as the JSON cells (160px), so
+  a long `state` does not stretch its row. A request still being served shows ⏳; a failed one
+  shows its status in red and the reply's
   `error.message` under Results. Requests the proxy rejected itself (`400`, `404`) are listed too,
   with 0 attempts.
+- The decisions list is **loaded lazily**: the newest 100 requests first, and the next 100 whenever
+  you scroll to the bottom of the table (or press **Load more**). The footer shows how many of the
+  logged requests are on screen. New requests logged while you scroll do not shift rows between
+  pages. A failed "load more" keeps the rows on screen and offers **Retry**.
 - Click a decisions row: its raw request and response bodies expand right below it; click the row
-  again or × Close to dismiss. Refresh covers this tab as well. Switching back to Chats restores
-  the chat you had open.
+  again or × Close to dismiss. Refresh covers this tab as well: it reloads as many rows as are on
+  screen. Switching back to Chats restores the chat you had open.
 - A failed load — the list, or the detail of a row you clicked — shows the error in place of the
   table; press Refresh to reload.
 
@@ -90,8 +96,13 @@ Relative paths resolve against `frontend-proxy/` (npm runs the dev script there)
 | GET /api/chats           | chat summaries with request counts, updated_at DESC  |
 | GET /api/chats/:id       | chat + request summaries + derived conversation      |
 | GET /api/requests/:id    | request metadata + raw bodies + assembled reply      |
-| GET /api/decisions       | decisions request summaries, newest first, no bodies |
+| GET /api/decisions       | one page of decisions request summaries, newest first, no bodies |
 | GET /api/decisions/:id   | one decisions request + its raw request and response |
+
+`GET /api/decisions` takes `limit` (default 100, at most 1000) and `before` (the lowest id you
+have; omit it for the newest rows) and answers `{ decisions, nextBefore, total }` — `nextBefore`
+is the cursor to pass back for the next page, or `null` once the list ended. Anything else in
+these two parameters is a 400.
 
 Only GET is served (405 otherwise); unknown ids → 404; failures → 500 with a JSON error
 envelope. The Zod schemas in [src/lib/api/schemas.ts](src/lib/api/schemas.ts) are the single
@@ -113,8 +124,9 @@ contract shared by the middleware and the browser client.
 - Decisions tab: reads the proxy's `decision_requests` table (schema v3). The list endpoint
   carries the projected `state`, `questions` and `answers` as parsed JSON and **no** bodies; the
   raw request and response bodies come from the detail endpoint of the row you open. A row whose
-  `status` is null is still being served — or lost its reply when the proxy stopped. There is no
-  paging or filtering, like the rest of the viewer.
+  `status` is null is still being served — or lost its reply when the proxy stopped. The list is
+  paged (keyset, by id) so a database with thousands of requests stays fast to open; the chats
+  list has no paging or filtering.
 - Raw bodies cross the API as UTF-8 text (lossy on invalid bytes) and can be large — the O(N²)
   storage note in the proxy README applies; the views render them as plain preformatted text.
 - The database is opened in normal mode, not `readonly` (a WAL database cannot be opened

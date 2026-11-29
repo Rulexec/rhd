@@ -5,8 +5,11 @@ import {
   ChatsResponseSchema,
   DecisionDetailSchema,
   DecisionsResponseSchema,
+  MAX_DECISIONS_PAGE_SIZE,
+  DECISIONS_PAGE_SIZE,
   RequestDetailSchema
 } from '../lib/api/schemas.js';
+import type { DecisionsPage } from '../lib/api/schemas.js';
 import type { LogsDb } from './db.js';
 import {
   getChatDetail,
@@ -48,6 +51,25 @@ export function matchApiRoute(pathname: string): ApiRoute | undefined {
     return { route: 'decision-detail', decisionId: Number(match[1]) };
   }
   return undefined;
+}
+
+/**
+ * Query of the decisions list route, separated for unit testing.
+ * `limit` defaults to DECISIONS_PAGE_SIZE and is capped at MAX_DECISIONS_PAGE_SIZE;
+ * `before` is the keyset cursor. Returns the page, or the message of the 400.
+ */
+export function parseDecisionsPage(params: URLSearchParams): DecisionsPage | string {
+  const limitRaw = params.get('limit');
+  const limit = limitRaw === null ? DECISIONS_PAGE_SIZE : Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DECISIONS_PAGE_SIZE) {
+    return `limit must be an integer between 1 and ${MAX_DECISIONS_PAGE_SIZE}, got "${limitRaw}"`;
+  }
+  const beforeRaw = params.get('before');
+  const before = beforeRaw === null ? null : Number(beforeRaw);
+  if (before !== null && (!Number.isInteger(before) || before < 1)) {
+    return `before must be a positive integer (the id of the last row you have), got "${beforeRaw}"`;
+  }
+  return { limit, before };
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -107,9 +129,15 @@ export function createApiMiddleware(db: LogsDb): Connect.NextHandleFunction {
           }
           break;
         }
-        case 'decisions':
-          sendJson(res, 200, DecisionsResponseSchema.parse({ decisions: listDecisions(db.raw) }));
+        case 'decisions': {
+          const page = parseDecisionsPage(url.searchParams);
+          if (typeof page === 'string') {
+            sendError(res, 400, page);
+          } else {
+            sendJson(res, 200, DecisionsResponseSchema.parse(listDecisions(db.raw, page)));
+          }
           break;
+        }
         case 'decision-detail': {
           const detail = getDecisionDetail(db.raw, matched.decisionId);
           if (detail === null) {

@@ -37,6 +37,8 @@ const detail = (id: number, overrides: Partial<DecisionDetail> = {}): DecisionDe
  * `mobxObservable`'s autorun runs once against plain fields, which is enough
  * for static render assertions. openDecision must return a promise — the
  * component calls flowResult(...).catch on it.
+ * The lazy-loading footer is covered by DecisionsViewLoadMore.test.ts; here
+ * the list is always fully loaded (no footer).
  */
 function createMockStore(options: {
   decisions?: DecisionSummary[];
@@ -58,6 +60,18 @@ function createMockStore(options: {
     },
     get hasDecisions() {
       return this._decisions.length > 0;
+    },
+    get hasMoreDecisions() {
+      return false;
+    },
+    get decisionsLoadingMore() {
+      return false;
+    },
+    get decisionsLoadMoreError() {
+      return null;
+    },
+    get decisionsTotal() {
+      return null;
     },
     openDecision,
     closeDecision
@@ -152,9 +166,11 @@ describe('DecisionsView', () => {
       const { getByTestId } = render(DecisionsViewHarness, { props: { store } });
       const cells = getByTestId('decision-row').querySelectorAll('td');
 
-      // State: the string itself, in a plain span — no <pre>.
+      // State: the string itself, in a plain span inside a height-capped
+      // container — the same collapse as the JSON cells — and no <pre>.
       expect(cells[2]!.querySelector('pre')).toBeNull();
       expect(cells[2]!.querySelector('.plain')?.textContent).toBe('charged twice');
+      expect(cells[2]!.querySelector('.cell-value .plain')).not.toBeNull();
       // Questions and Results: pretty JSON.
       const pres = getByTestId('decision-row').querySelectorAll('pre.json');
       expect(pres).toHaveLength(2);

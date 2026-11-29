@@ -14,6 +14,10 @@
   const hasDecisionsGetter = mobxObservable(() => store.hasDecisions);
   const loadingGetter = mobxObservable(() => store.decisionsLoading);
   const errorGetter = mobxObservable(() => store.decisionsError);
+  const hasMoreGetter = mobxObservable(() => store.hasMoreDecisions);
+  const loadingMoreGetter = mobxObservable(() => store.decisionsLoadingMore);
+  const loadMoreErrorGetter = mobxObservable(() => store.decisionsLoadMoreError);
+  const totalGetter = mobxObservable(() => store.decisionsTotal);
   const selectedDecisionIdGetter = mobxObservable(() => store.selectedDecisionId);
   const detailGetter = mobxObservable(() => store.decisionDetail);
 
@@ -21,8 +25,44 @@
   let hasDecisions = $derived(hasDecisionsGetter());
   let loading = $derived(loadingGetter());
   let error = $derived(errorGetter());
+  let hasMore = $derived(hasMoreGetter());
+  let loadingMore = $derived(loadingMoreGetter());
+  let loadMoreError = $derived(loadMoreErrorGetter());
+  let total = $derived(totalGetter());
   let selectedDecisionId = $derived(selectedDecisionIdGetter());
   let detail = $derived(detailGetter());
+
+  // The list is loaded lazily: older rows are fetched when the footer of the
+  // table comes near the viewport (the "Load more" button does the same).
+  let scrollContainer: HTMLDivElement | null = $state(null);
+  let moreCell: HTMLTableCellElement | null = $state(null);
+  let moreVisible: boolean = $state(false);
+
+  $effect(() => {
+    if (scrollContainer === null || moreCell === null || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        moreVisible = entries.some((entry) => entry.isIntersecting);
+      },
+      { root: scrollContainer, rootMargin: '0px 0px 200px 0px' }
+    );
+    observer.observe(moreCell);
+    return () => observer.disconnect();
+  });
+
+  // Re-evaluated whenever a page landed: a footer still in view loads on.
+  $effect(() => {
+    if (moreVisible && hasMore && !loadingMore && !loadMoreError) {
+      handleLoadMore();
+    }
+  });
+
+  function handleLoadMore(): void {
+    // Fire-and-forget: load errors land in store.decisionsLoadMoreError.
+    void flowResult(store.loadMoreDecisions()).catch(() => {});
+  }
 
   function formatClock(ts: string): string {
     return new Date(ts).toLocaleTimeString();
@@ -65,7 +105,9 @@
 
 {#snippet jsonCell(value: unknown)}
   {#if typeof value === 'string'}
-    <span class="plain">{value}</span>
+    <div class="cell-value">
+      <span class="plain">{value}</span>
+    </div>
   {:else if value === null || value === undefined}
     <span class="plain {commonStyles['text-muted']}">—</span>
   {:else}
@@ -83,7 +125,7 @@
   />
 
   {#if !loading && !error && hasDecisions}
-    <div class="decisions-scroll">
+    <div class="decisions-scroll" bind:this={scrollContainer}>
       <table class="decisions-table">
         <thead>
           <tr>
@@ -145,6 +187,49 @@
               </tr>
             {/if}
           {/each}
+          {#if loadingMore}
+            <tr class="decisions-more-row">
+              <td colspan="5" data-testid="decisions-more-loading">
+                <div class="decisions-more">
+                  <span class={commonStyles['text-muted']}>Loading more...</span>
+                </div>
+              </td>
+            </tr>
+          {:else if loadMoreError}
+            <tr class="decisions-more-row">
+              <td colspan="5" data-testid="decisions-more-error">
+                <div class="decisions-more">
+                  <span class={commonStyles['text-error']}>
+                    Failed to load more: {loadMoreError}
+                  </span>
+                  <button
+                    class="{commonStyles['btn']} {commonStyles['btn-ghost']} {commonStyles['btn-sm']}"
+                    onclick={handleLoadMore}
+                    data-testid="decisions-retry"
+                  >
+                    Retry
+                  </button>
+                </div>
+              </td>
+            </tr>
+          {:else if hasMore}
+            <tr class="decisions-more-row">
+              <td colspan="5" bind:this={moreCell} data-testid="decisions-more">
+                <div class="decisions-more">
+                  <button
+                    class="{commonStyles['btn']} {commonStyles['btn-ghost']} {commonStyles['btn-sm']}"
+                    onclick={handleLoadMore}
+                    data-testid="decisions-load-more"
+                  >
+                    Load more
+                  </button>
+                  <span class={commonStyles['text-muted']}>
+                    {#if total !== null}{decisions.length} of {total} requests shown{:else}More requests available{/if}
+                  </span>
+                </div>
+              </td>
+            </tr>
+          {/if}
         </tbody>
       </table>
     </div>
@@ -223,6 +308,21 @@
     background: var(--color-bg-secondary);
   }
 
+  .decisions-more-row td {
+    padding: var(--spacing-md);
+    text-align: center;
+    border-bottom: none;
+  }
+
+  .decisions-more {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-md);
+    word-break: break-word;
+  }
+
   .request-id {
     font-weight: 600;
   }
@@ -254,13 +354,22 @@
     word-break: break-word;
   }
 
+  /* Height-capped, scrollable value containers — the same for every column. */
+  .cell-value,
+  .json {
+    max-height: 160px;
+    overflow: auto;
+  }
+
+  .cell-value {
+    padding: 2px 0;
+  }
+
   .json {
     margin: 0;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     line-height: 1.45;
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 160px;
-    overflow: auto;
   }
 </style>

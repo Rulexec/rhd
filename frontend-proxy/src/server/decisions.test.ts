@@ -5,17 +5,23 @@ import type { AddressInfo } from 'node:net';
 import type Database from 'better-sqlite3';
 import {
   ApiErrorSchema,
+  DECISIONS_PAGE_SIZE,
   DecisionDetailSchema,
   DecisionsResponseSchema
 } from '../lib/api/schemas.js';
+import type { DecisionsPage } from '../lib/api/schemas.js';
 import { createFixtureDb, seedDecision, type FixtureDb, type SeedDecision } from './fixture.js';
 import { getDecisionDetail, listDecisions } from './queries.js';
 import { createApiMiddleware, matchApiRoute } from './routes.js';
 
 /**
  * Query and HTTP tests for the Decisions endpoints: `GET /api/decisions`
- * (newest first, no bodies) and `GET /api/decisions/:id` (summary + raw bodies).
+ * (row mapping of one page, no bodies) and `GET /api/decisions/:id` (summary +
+ * raw bodies). The paging of the list is covered by decisionsPaging.test.ts.
  */
+
+/** The page a client gets without query parameters. */
+const FIRST_PAGE: DecisionsPage = { limit: DECISIONS_PAGE_SIZE, before: null };
 
 /** Fixtures created during a test, torn down in afterEach. */
 const fixtures: FixtureDb[] = [];
@@ -94,9 +100,13 @@ describe('matchApiRoute (decisions)', () => {
 });
 
 describe('listDecisions', () => {
-  it('returns an empty list for an empty table', () => {
+  it('returns an empty, ended page for an empty table', () => {
     const fixture = newFixture();
-    expect(listDecisions(fixture.db)).toEqual([]);
+    expect(listDecisions(fixture.db, FIRST_PAGE)).toEqual({
+      decisions: [],
+      nextBefore: null,
+      total: 0
+    });
   });
 
   it('lists requests newest first and never the raw bodies', () => {
@@ -105,7 +115,7 @@ describe('listDecisions', () => {
     const second = seedDecision(fixture.db, completed({ model: 'model-b' }));
     const third = seedDecision(fixture.db, completed({ model: 'any' }));
 
-    const decisions = listDecisions(fixture.db);
+    const decisions = listDecisions(fixture.db, FIRST_PAGE).decisions;
     expect(decisions.map((decision) => decision.id)).toEqual([third, second, first]);
     // No body keys in the list payload: the exact key set, and no body content.
     expect(Object.keys(decisions[0]!).sort()).toEqual([
@@ -131,7 +141,7 @@ describe('listDecisions', () => {
   it('maps a completed row and parses the three JSON columns', () => {
     const fixture = newFixture();
     const id = seedDecision(fixture.db, completed());
-    expect(listDecisions(fixture.db)).toEqual([
+    expect(listDecisions(fixture.db, FIRST_PAGE).decisions).toEqual([
       {
         id,
         ts: '2026-11-27T10:00:00+00:00',
@@ -155,13 +165,13 @@ describe('listDecisions', () => {
     const questions = { has_logo: { type: 'noul', instructions: 'A logo?' }, box: { type: 'box' } };
     seedDecision(fixture.db, completed({ state, questions, answers: { has_logo: { type: 'refusal' } } }));
 
-    expect(listDecisions(fixture.db)[0]).toMatchObject({ state, questions, answers: { has_logo: { type: 'refusal' } } });
+    expect(listDecisions(fixture.db, FIRST_PAGE).decisions[0]).toMatchObject({ state, questions, answers: { has_logo: { type: 'refusal' } } });
   });
 
   it('maps NULL columns to null: an in-flight request', () => {
     const fixture = newFixture();
     const id = seedDecision(fixture.db, { ts: '2026-11-27T10:00:05+00:00', requestBody: '{"model":"any"}' });
-    expect(listDecisions(fixture.db)).toEqual([
+    expect(listDecisions(fixture.db, FIRST_PAGE).decisions).toEqual([
       {
         id,
         ts: '2026-11-27T10:00:05+00:00',
@@ -183,7 +193,7 @@ describe('listDecisions', () => {
     const fixture = newFixture();
     seedDecision(fixture.db, completed({ status: 503, provider: null, attempts: 2, answers: null, error: 'upstream unavailable' }));
 
-    expect(listDecisions(fixture.db)[0]).toMatchObject({
+    expect(listDecisions(fixture.db, FIRST_PAGE).decisions[0]).toMatchObject({
       status: 503,
       error: 'upstream unavailable',
       provider: null,
@@ -198,7 +208,7 @@ describe('listDecisions', () => {
     // A row the proxy could never write (defensive path only).
     fixture.db.prepare('UPDATE decision_requests SET state = ?, questions = NULL').run('not json');
 
-    const decision = listDecisions(fixture.db)[0]!;
+    const decision = listDecisions(fixture.db, FIRST_PAGE).decisions[0]!;
     expect(decision.state).toBe('not json');
     expect(decision.questions).toBeNull();
   });
@@ -211,7 +221,7 @@ describe('getDecisionDetail', () => {
     const id = seedDecision(fixture.db, seed);
 
     const detail = getDecisionDetail(fixture.db, id)!;
-    expect(detail.summary).toEqual(listDecisions(fixture.db)[0]);
+    expect(detail.summary).toEqual(listDecisions(fixture.db, FIRST_PAGE).decisions[0]);
     expect(detail.requestBody).toBe(seed.requestBody);
     expect(detail.responseBody).toBe(seed.responseBody);
   });
@@ -246,6 +256,8 @@ describe('decisions API over HTTP', () => {
     expect(listText).not.toContain('requestBody');
     const list = DecisionsResponseSchema.parse(JSON.parse(listText));
     expect(list.decisions.map((decision) => decision.id)).toEqual([newer, older]);
+    expect(list.nextBefore).toBeNull();
+    expect(list.total).toBe(2);
 
     const detailResponse = await fetch(`${base}/api/decisions/${older}`);
     expect(detailResponse.status).toBe(200);

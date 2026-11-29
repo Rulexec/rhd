@@ -5,6 +5,8 @@ import type {
   ConversationTurn,
   DecisionDetail,
   DecisionSummary,
+  DecisionsPage,
+  DecisionsResponse,
   RequestDetail,
   RequestSummary
 } from '../lib/api/schemas.js';
@@ -268,16 +270,46 @@ export function getRequestDetail(db: Database.Database, requestId: number): Requ
   };
 }
 
-/** Logged decisions requests, newest first, without the raw bodies. */
-export function listDecisions(db: Database.Database): DecisionSummary[] {
-  return db
-    .prepare(
-      `SELECT ${DECISION_SUMMARY_COLUMNS}
-       FROM decision_requests
-       ORDER BY id DESC`
-    )
-    .all()
-    .map((row) => toDecisionSummary(row as DecisionRow));
+/**
+ * One page of logged decisions requests, newest first, without the raw bodies.
+ * Keyset paging: `before` lists only rows with a lower id, so requests logged
+ * while the user scrolls cannot shift rows between pages. `nextBefore` is the
+ * cursor for the next page, null once the list ended.
+ */
+export function listDecisions(db: Database.Database, page: DecisionsPage): DecisionsResponse {
+  // One row more than asked for: it tells whether a next page exists.
+  const rows = (
+    page.before === null
+      ? db.prepare(`
+          SELECT ${DECISION_SUMMARY_COLUMNS}
+          FROM decision_requests
+          ORDER BY id DESC
+          LIMIT ?
+        `).all(page.limit + 1)
+      : db.prepare(`
+          SELECT ${DECISION_SUMMARY_COLUMNS}
+          FROM decision_requests
+          WHERE id < ?
+          ORDER BY id DESC
+          LIMIT ?
+        `).all(page.before, page.limit + 1)
+  ) as DecisionRow[];
+
+  const hasMore = rows.length > page.limit;
+  const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+  return {
+    decisions: pageRows.map((row) => toDecisionSummary(row)),
+    nextBefore: hasMore ? (pageRows.at(-1)?.id ?? null) : null,
+    total: countDecisions(db)
+  };
+}
+
+/** Number of logged decisions requests. */
+export function countDecisions(db: Database.Database): number {
+  const row = db.prepare('SELECT COUNT(*) AS total FROM decision_requests').get() as {
+    total: number;
+  };
+  return row.total;
 }
 
 /** One decisions request with its raw bodies as UTF-8 text. Null when it does not exist. */

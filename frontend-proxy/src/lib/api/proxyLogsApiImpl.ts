@@ -3,6 +3,7 @@ import {
   ApiErrorSchema,
   ChatDetailSchema,
   ChatsResponseSchema,
+  DECISIONS_PAGE_SIZE,
   DecisionDetailSchema,
   DecisionsResponseSchema,
   RequestDetailSchema
@@ -11,6 +12,7 @@ import type {
   ChatDetail,
   ChatsResponse,
   DecisionDetail,
+  DecisionsPage,
   DecisionsResponse,
   RequestDetail
 } from './schemas.js';
@@ -68,8 +70,15 @@ export function getRequestDetail(requestId: number): Promise<RequestDetail> {
   return fetchJson(`/api/requests/${requestId}`, RequestDetailSchema);
 }
 
-export function listDecisions(): Promise<DecisionsResponse> {
-  return fetchJson('/api/decisions', DecisionsResponseSchema);
+/** One page of the decisions list (newest first); see DecisionsPage for the keyset cursor. */
+export function listDecisions(
+  page: DecisionsPage = { limit: DECISIONS_PAGE_SIZE, before: null }
+): Promise<DecisionsResponse> {
+  const query = new URLSearchParams({ limit: String(page.limit) });
+  if (page.before !== null) {
+    query.set('before', String(page.before));
+  }
+  return fetchJson(`/api/decisions?${query}`, DecisionsResponseSchema);
 }
 
 export function getDecisionDetail(decisionId: number): Promise<DecisionDetail> {

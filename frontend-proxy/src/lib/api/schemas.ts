@@ -138,10 +138,32 @@ export const DecisionSummarySchema = z.object({
 });
 export type DecisionSummary = z.infer<typeof DecisionSummarySchema>;
 
-/** GET /api/decisions response. */
+/** Rows per page of the decisions list (the first page and every "load more"). */
+export const DECISIONS_PAGE_SIZE = 100;
+
+/** Largest page the list endpoint serves; a bigger `limit` is a 400. */
+export const MAX_DECISIONS_PAGE_SIZE = 1000;
+
+/**
+ * Which page of the decisions list to fetch. `before` is the keyset cursor:
+ * only rows with a lower id are returned, so requests logged while the user
+ * scrolls cannot shift rows between pages.
+ */
+export interface DecisionsPage {
+  /** Rows to return, 1..MAX_DECISIONS_PAGE_SIZE. */
+  limit: number;
+  /** The id of the last row already fetched, or null for the newest rows. */
+  before: number | null;
+}
+
+/** GET /api/decisions response (query: `limit`, `before` — see DecisionsPage). */
 export const DecisionsResponseSchema = z.object({
-  /** Newest first (ORDER BY id DESC). */
-  decisions: z.array(DecisionSummarySchema)
+  /** One page, newest first (ORDER BY id DESC). At most `limit` rows. */
+  decisions: z.array(DecisionSummarySchema),
+  /** Cursor for the next page (the lowest id in `decisions`), or null when the list ended. */
+  nextBefore: z.number().int().nullable(),
+  /** Logged requests in total, whatever the page. */
+  total: z.number().int().nonnegative()
 });
 export type DecisionsResponse = z.infer<typeof DecisionsResponseSchema>;
 

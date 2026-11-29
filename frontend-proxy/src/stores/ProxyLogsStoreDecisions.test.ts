@@ -40,6 +40,11 @@ function decisionDetail(id: number, overrides: Partial<DecisionDetail> = {}): De
   };
 }
 
+/** One API page as the middleware serves it; `nextBefore` null = the list ended. */
+function page(decisions: DecisionSummary[], nextBefore: number | null = null): DecisionsResponse {
+  return { decisions, nextBefore, total: decisions.length };
+}
+
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => {
@@ -62,7 +67,7 @@ describe('ProxyLogsStore — Decisions tab', () => {
       listChats: vi.fn().mockResolvedValue({ chats: [] }),
       getChatDetail: vi.fn(),
       getRequestDetail: vi.fn(),
-      listDecisions: vi.fn().mockResolvedValue({ decisions: [decision(1), decision(2)] }),
+      listDecisions: vi.fn().mockResolvedValue(page([decision(1), decision(2)])),
       getDecisionDetail: vi.fn().mockImplementation((id: number) =>
         Promise.resolve(decisionDetail(id))
       )
@@ -78,6 +83,11 @@ describe('ProxyLogsStore — Decisions tab', () => {
     expect(store.decisionsLoaded).toBe(false);
     expect(store.decisionsLoading).toBe(false);
     expect(store.decisionsError).toBe(null);
+    expect(store.decisionsCursor).toBe(null);
+    expect(store.decisionsTotal).toBe(null);
+    expect(store.hasMoreDecisions).toBe(false);
+    expect(store.decisionsLoadingMore).toBe(false);
+    expect(store.decisionsLoadMoreError).toBe(null);
     expect(store.selectedDecisionId).toBe(null);
     expect(store.decisionDetail).toBe(null);
     expect(store.refreshing).toBe(false);
@@ -123,7 +133,7 @@ describe('ProxyLogsStore — Decisions tab', () => {
       store.setView('decisions');
 
       expect(mockApi.listDecisions).toHaveBeenCalledTimes(1);
-      pending.resolve({ decisions: [] });
+      pending.resolve(page([]));
       await flush();
       expect(store.decisionsLoaded).toBe(true);
       expect(store.decisionsLoading).toBe(false);
@@ -146,7 +156,7 @@ describe('ProxyLogsStore — Decisions tab', () => {
       const flow = store.loadDecisions();
       expect(store.decisionsLoading).toBe(true);
 
-      pending.resolve({ decisions: [decision(1)] });
+      pending.resolve(page([decision(1)]));
       await flow;
 
       expect(store.decisions).toHaveLength(1);
@@ -257,14 +267,16 @@ describe('ProxyLogsStore — Decisions tab', () => {
 
     it('should reload the decisions list once loaded, alongside the chats', async () => {
       await store.loadDecisions();
-      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce({
-        decisions: [decision(3), decision(2), decision(1)]
-      });
+      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce(
+        page([decision(3), decision(2), decision(1)])
+      );
 
       await store.refresh();
 
       expect(mockApi.listChats).toHaveBeenCalledTimes(1);
       expect(mockApi.listDecisions).toHaveBeenCalledTimes(2);
+      // As many rows as were on screen, from the top of the list.
+      expect(mockApi.listDecisions).toHaveBeenLastCalledWith({ limit: 2, before: null });
       expect(store.decisions.map((d) => d.id)).toEqual([3, 2, 1]);
       expect(store.refreshing).toBe(false);
     });
@@ -272,9 +284,9 @@ describe('ProxyLogsStore — Decisions tab', () => {
     it('should keep an existing selection and refresh its detail', async () => {
       await store.loadDecisions();
       await store.openDecision(2);
-      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce({
-        decisions: [decision(2), decision(1)]
-      });
+      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce(
+        page([decision(2), decision(1)])
+      );
       vi.mocked(mockApi.getDecisionDetail).mockResolvedValueOnce(
         decisionDetail(2, { responseBody: '{"refreshed":true}' })
       );
@@ -289,7 +301,7 @@ describe('ProxyLogsStore — Decisions tab', () => {
     it('should close a selection that vanished from the refreshed list', async () => {
       await store.loadDecisions();
       await store.openDecision(2);
-      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce({ decisions: [decision(1)] });
+      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce(page([decision(1)]));
 
       await store.refresh();
 
@@ -332,7 +344,7 @@ describe('ProxyLogsStore — Decisions tab', () => {
     it('should route a chat failure to chatsError, not decisionsError', async () => {
       await store.loadDecisions();
       vi.mocked(mockApi.listChats).mockRejectedValueOnce(new Error('chats boom'));
-      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce({ decisions: [decision(9)] });
+      vi.mocked(mockApi.listDecisions).mockResolvedValueOnce(page([decision(9)]));
 
       await store.refresh();
 

@@ -32,10 +32,17 @@ completions log) and **Decisions** (the requests served by the proxy's Decisions
   with **Request** (`#id`, time, path, requested `model`), **Status** (HTTP code, the provider
   that answered, attempts, duration), **State**, **Questions** and **Results** (the reply's
   `answers`) columns. JSON values render as pretty JSON in height-capped `<pre>`s; a string
-  `state` renders as plain text. ⏳ while `status` is null (in flight, or the reply was lost
+  `state` renders as plain text. Every value of these three columns — the string `state` included —
+  sits in a container capped at 160px that scrolls internally, so a long `state` does not stretch
+  its row. ⏳ while `status` is null (in flight, or the reply was lost
   when the proxy stopped); a failed request (status ≥ 400) shows its status in red and the
   reply's `error.message` under Results. Proxy rejections (`400`, `404`) are listed with
   0 attempts.
+- The decisions list is lazy-loaded in pages of 100 (`DECISIONS_PAGE_SIZE`): the first page on
+  the first visit, then each next page when the table's footer comes near the viewport
+  (`IntersectionObserver` on the footer cell, rooted in the scroll container) or on its
+  **Load more** button. The footer shows `N of total requests shown`. A failed load-more keeps
+  the rows and shows the error + **Retry** under the list (not in place of it).
 - Clicking a decisions row expands `DecisionDetailView` right below it (a table row with
   `colspan=5`): the raw request and response bodies as two `RawBodyView`s, plus × Close. A
   second click on the row closes it. Rows are focusable `<tr>`s with `aria-expanded`.
@@ -61,9 +68,10 @@ completions log) and **Decisions** (the requests served by the proxy's Decisions
   5 s busy timeout so concurrent proxy writes don't fail viewer reads. Read-only is enforced by
   the query layer (`src/server/queries.ts` contains only `SELECT`s; no write routes exist,
   non-GET → 405).
-- JSON API served by the middleware: `GET /api/chats`, `GET /api/chats/:id`,
-  `GET /api/requests/:id`, `GET /api/decisions`, `GET /api/decisions/:id`; unknown ids → 404,
-  failures → 500 with a JSON error envelope. The Zod schemas in
+- `JSON API served by the middleware: `GET /api/chats`, `GET /api/chats/:id`,
+  `GET /api/requests/:id`, `GET /api/decisions?limit=&before=`, `GET /api/decisions/:id`;
+  unknown ids → 404, bad `limit`/`before` → 400, failures → 500 with a JSON error envelope.
+  The Zod schemas in
   `src/lib/api/schemas.ts` are the single contract shared by server and client — shapes cannot
   drift.
 - Client: one MobX root store `ProxyLogsStore` (`makeAutoObservable`, generator-method flows,
@@ -109,11 +117,16 @@ completions log) and **Decisions** (the requests served by the proxy's Decisions
   clicks dispatch `tabChange`; `App.svelte` calls `store.setView`. While Decisions is active the
   chats layout is only unmounted — its selection lives in the store (plus `App`'s local
   `selectedChatId`), so switching back restores it.
-- The Decisions list is loaded once: `setView('decisions')` starts `loadDecisions()` unless
-  `decisionsLoaded` (or a load is in flight); later switches do not refetch. `refresh()` reloads
-  it only once it has been loaded, and its decisions part is independent of its chats part: each
+- The Decisions list is paged (keyset by id: `before` = lowest id fetched, so rows logged
+  meanwhile do not shift pages; the response carries `nextBefore` and `total`). `setView('decisions')`
+  starts `loadDecisions()` (first page) unless `decisionsLoaded` (or a load is in flight); later
+  switches do not refetch. `loadMoreDecisions()` appends the next page — a no-op unless loaded
+  with `decisionsCursor !== null` and none in flight; its failure lands in `decisionsLoadMoreError`
+  (under the list). `refresh()` reloads as many rows as are on screen (page by page above
+  `MAX_DECISIONS_PAGE_SIZE`) and its decisions part is independent of its chats part: each
   reports failures in its own error field (`decisionsError` vs `chatsError`), neither blocks the
-  other, a vanished selection is closed and a 404 on the way counts as vanished.
+  other, a vanished selection is closed and a 404 on the way counts as vanished. A load-more
+  fetched against a list that a refresh replaced meanwhile is dropped (`#decisionsEpoch`).
 - `openDecision` has the same stale-apply guard as `openRequest` (the fetched detail is applied
   only while the selection still targets that id). Its failure lands in `decisionsError` — the
   store has one error field for all decisions failures — and `DecisionsView` shows that error in
@@ -141,10 +154,14 @@ completions log) and **Decisions** (the requests served by the proxy's Decisions
 - Contract: `frontend-proxy/src/lib/api/schemas.ts`
 - Client API: `frontend-proxy/src/lib/api/{ProxyLogsApi,proxyLogsApiImpl}.ts`
 - Store: `frontend-proxy/src/stores/ProxyLogsStore.ts` (tests split: `ProxyLogsStore.test.ts`
-  for chats, `ProxyLogsStoreDecisions.test.ts` for the decisions tab)
+  for chats, `ProxyLogsStoreDecisions.test.ts` for the decisions tab,
+  `ProxyLogsStoreDecisionsPaging.test.ts` for its lazy loading); the page-by-page fetch helper
+  is `frontend-proxy/src/stores/decisionsPaging.ts`
 - Components: `frontend-proxy/src/lib/components/*.svelte` — the Decisions tab is
   `ViewerTabs`, `DecisionsView` and `DecisionDetailView`, each with a `*Harness.svelte` and a
-  `*.test.ts`
+  `*.test.ts` (`DecisionsViewLoadMore.test.ts` covers the lazy-loading footer)
+- Server tests: `frontend-proxy/src/server/decisions.test.ts` (row mapping, detail, HTTP) and
+  `decisionsPaging.test.ts` (keyset paging, query validation)
 
 ## Related
 
