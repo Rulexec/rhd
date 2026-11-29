@@ -3,6 +3,7 @@
   import { getProxyLogsStore } from '../../context.js';
   import type { DecisionSummary } from '../../lib/api/schemas.js';
   import { mobxObservable } from '../../util/mobxObservable.svelte.js';
+  import { formatUsage } from '../../util/usage.js';
   import StatusMessage from './StatusMessage.svelte';
   import DecisionDetailView from './DecisionDetailView.svelte';
   import commonStyles from '../styles/common.module.css';
@@ -76,6 +77,16 @@
   function formatAttempts(attempts: number | null): string {
     if (attempts === null) return '—';
     return attempts === 1 ? '1 attempt' : `${attempts} attempts`;
+  }
+
+  /**
+   * The model that actually served an `any` request — the answering
+   * provider's model, which the reply names. Null when the reply names no
+   * other model than the requested one.
+   */
+  function actualModel(decision: DecisionSummary): string | null {
+    const { model, responseModel } = decision;
+    return responseModel !== null && responseModel !== model ? responseModel : null;
   }
 
   /**
@@ -154,6 +165,15 @@
                 <div class="request-meta {commonStyles['text-muted']}">{formatClock(decision.ts)}</div>
                 <div class="request-meta {commonStyles['text-muted']}">{decision.path}</div>
                 <div class="request-model">{decision.model ?? '—'}</div>
+                {#if actualModel(decision) !== null}
+                  <div
+                    class="request-model {commonStyles['text-muted']}"
+                    title="the model that served the request"
+                    data-testid="decision-model"
+                  >
+                    → {actualModel(decision)}
+                  </div>
+                {/if}
               </td>
               <td class="col-status">
                 <div class="status {isFailed(decision) ? 'st-error' : 'st-ok'}">
@@ -168,6 +188,12 @@
                 <div class="request-meta {commonStyles['text-muted']}">
                   {decision.durationMs === null ? '—' : `${decision.durationMs}ms`}
                 </div>
+                <!-- The price and token counts the reply reported; nothing without a reply. -->
+                {#if decision.cost !== null || decision.usage !== null}
+                  <div class="request-meta" data-testid="decision-cost">
+                    {formatUsage(decision.usage, decision.cost)}
+                  </div>
+                {/if}
               </td>
               <td class="col-json">{@render jsonCell(decision.state)}</td>
               <td class="col-json">{@render jsonCell(decision.questions)}</td>

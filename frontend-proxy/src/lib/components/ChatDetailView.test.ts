@@ -29,7 +29,10 @@ const request = (id: number, model: string): RequestSummary => ({
   status: 200,
   durationMs: 500,
   error: null,
-  hasAssembled: true
+  hasAssembled: true,
+  responseModel: null,
+  usage: null,
+  cost: null
 });
 
 const chatDetail: ChatDetail = {

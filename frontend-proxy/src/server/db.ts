@@ -10,7 +10,7 @@ export const DB_FILE_NAME = 'chats.sqlite3';
  * packages/rhd_ai_proxy/src/logging/schema.rs — the viewer must not depend on the
  * Rust crate). Databases stamped with any other version are rejected at open.
  */
-export const EXPECTED_LOGGING_SCHEMA_VERSION = 3;
+export const EXPECTED_LOGGING_SCHEMA_VERSION = 4;
 
 /** How long queries wait on the database lock before failing (concurrent proxy writers). */
 const BUSY_TIMEOUT_MS = 5000;

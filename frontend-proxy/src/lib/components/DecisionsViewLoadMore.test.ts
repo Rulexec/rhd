@@ -22,7 +22,10 @@ const decision = (id: number): DecisionSummary => ({
   attempts: 1,
   state: 'charged twice',
   questions: {},
-  answers: {}
+  answers: {},
+  responseModel: null,
+  usage: null,
+  cost: null
 });
 
 /**

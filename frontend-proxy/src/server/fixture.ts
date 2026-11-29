@@ -6,8 +6,9 @@ import { DB_FILE_NAME, EXPECTED_LOGGING_SCHEMA_VERSION } from './db.js';
 
 // COPIED from packages/rhd_ai_proxy/src/logging/schema.rs (SCHEMA). Keep in sync.
 // The viewer must not depend on the Rust crate, so the DDL is deliberately
-// duplicated here. Stamp the same user_version the proxy writes so the open-time
-// version guard in db.ts accepts fixture databases.
+// duplicated here. (The DDL sits in a template literal: keep the SQL comments
+// free of backticks.) Stamp the same user_version the proxy writes so the
+// open-time version guard in db.ts accepts fixture databases.
 export const LOGGING_SCHEMA = `
 CREATE TABLE IF NOT EXISTS chats (
     id         INTEGER PRIMARY KEY,
@@ -33,7 +34,12 @@ CREATE TABLE IF NOT EXISTS requests (
     status             INTEGER,
     duration_ms        INTEGER,
     error              TEXT,
-    response_assembled TEXT
+    response_assembled TEXT,
+    -- The model named by the reply: the dated version, or the model a router
+    -- or an anyModel chain actually picked. NULL without a reply.
+    response_model     TEXT,
+    -- The reply's usage object as compact JSON text; NULL when it has none.
+    usage              TEXT
 );
 CREATE TABLE IF NOT EXISTS raw (
     request_id    INTEGER PRIMARY KEY REFERENCES requests(id),
@@ -67,6 +73,12 @@ CREATE TABLE IF NOT EXISTS decision_requests (
     state         TEXT,
     questions     TEXT,
     answers       TEXT,
+    -- The model named by the reply, i.e. the model that served the request
+    -- when model above is the anyModel alias; NULL without an answer.
+    response_model TEXT,
+    -- The reply's usage object as compact JSON text; NULL when it has none.
+    usage         TEXT,
+    -- The request exactly as received and the JSON reply exactly as sent.
     request_body  BLOB NOT NULL,
     response_body BLOB
 );
@@ -104,6 +116,15 @@ export interface SeedRequest {
   durationMs?: number | null;
   error?: string | null;
   responseAssembled?: string | null;
+  /**
+   * The `model` named by the reply; undefined and null stay NULL.
+   */
+  responseModel?: string | null;
+  /**
+   * The reply's `usage`: stored as compact JSON text the way the proxy stores
+   * it; undefined and null stay NULL.
+   */
+  usage?: unknown;
   requestBody: string;
   responseBody?: string | null;
 }
@@ -119,9 +140,12 @@ export function seedChat(db: Database.Database, title: string, model: string | n
 
 /** Insert one request + raw row; returns the request id. */
 export function seedRequest(db: Database.Database, seed: SeedRequest): number {
+  const jsonText = (value: unknown): string | null =>
+    value === undefined || value === null ? null : JSON.stringify(value);
   const info = db.prepare(
-    `INSERT INTO requests (chat_id, ts, method, path, model, stream, status, duration_ms, error, response_assembled)
-     VALUES (?, ?, 'POST', '/v1/chat/completions', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO requests (chat_id, ts, method, path, model, stream, status, duration_ms, error,
+                           response_assembled, response_model, usage)
+     VALUES (?, ?, 'POST', '/v1/chat/completions', ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     seed.chatId,
     seed.ts ?? new Date().toISOString(),
@@ -130,7 +154,9 @@ export function seedRequest(db: Database.Database, seed: SeedRequest): number {
     seed.status ?? null,
     seed.durationMs ?? null,
     seed.error ?? null,
-    seed.responseAssembled ?? null
+    seed.responseAssembled ?? null,
+    seed.responseModel ?? null,
+    jsonText(seed.usage)
   );
   const requestId = Number(info.lastInsertRowid);
   db.prepare('INSERT INTO raw (request_id, request_body, response_body) VALUES (?, ?, ?)').run(
@@ -161,6 +187,10 @@ export interface SeedDecision {
   state?: unknown;
   questions?: unknown;
   answers?: unknown;
+  /** The `model` named by the reply; undefined and null stay NULL. */
+  responseModel?: string | null;
+  /** The reply's `usage`, stored as compact JSON text; undefined and null stay NULL. */
+  usage?: unknown;
   requestBody: string;
   /** Null while the request is in flight. */
   responseBody?: string | null;
@@ -178,8 +208,8 @@ export function seedDecision(db: Database.Database, seed: SeedDecision): number 
     .prepare(
       `INSERT INTO decision_requests
         (ts, path, model, status, duration_ms, error, provider, attempts,
-         state, questions, answers, request_body, response_body)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         state, questions, answers, response_model, usage, request_body, response_body)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       seed.ts ?? new Date().toISOString(),
@@ -193,6 +223,8 @@ export function seedDecision(db: Database.Database, seed: SeedDecision): number 
       jsonText(seed.state),
       jsonText(seed.questions),
       jsonText(seed.answers),
+      seed.responseModel ?? null,
+      jsonText(seed.usage),
       Buffer.from(seed.requestBody, 'utf-8'),
       responseBody
     );

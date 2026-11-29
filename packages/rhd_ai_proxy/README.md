@@ -334,31 +334,45 @@ Content-only identification has inherent limits:
 
 ### Schema
 
-Schema version 3 (stamped in `PRAGMA user_version`). A database stamped with an older version is
-**upgraded in place** when the proxy opens it: the schema is re-applied and the new version stamped.
-That is safe because every statement is `CREATE … IF NOT EXISTS` — existing tables are left alone
-and only what is missing is created (version 3 added `decision_requests`; version 2 had introduced
-`prefix_hashes.len` and `messages`). Upgrades are additive only; nothing existing is ever altered.
-Two kinds of database are still rejected at startup: an unversioned file from before versioning
-(v1), which must be deleted or moved to start fresh, and a database written by a newer `rhd_ai_proxy`,
-which needs that newer build — do not delete it.
+Schema version 4 (stamped in `PRAGMA user_version`). A database stamped with an older version is
+**upgraded in place** when the proxy opens it: the schema is re-applied, the columns a re-applied
+DDL cannot add to an existing table are added with `ALTER TABLE … ADD COLUMN`, and the new version
+stamped. The DDL is safe to re-apply because every statement is `CREATE … IF NOT EXISTS` — existing
+tables are left alone and only what is missing is created (version 3 added `decision_requests`;
+version 2 had introduced `prefix_hashes.len` and `messages`). Version 4 is the first to extend
+existing tables: it added `response_model` and `usage` to `requests` and `decision_requests`
+(nullable, no default — existing rows read `NULL`). Upgrades are additive only; nothing existing is
+ever altered. Two kinds of database are still rejected at startup: an unversioned file from before
+versioning (v1), which must be deleted or moved to start fresh, and a database written by a newer
+`rhd_ai_proxy`, which needs that newer build — do not delete it.
 
 Both rejections surface as `Error: Logging(IncompatibleSchema { path, found, expected })`, so the
 direction is the two versions: `found: 0` is an unversioned file, `found` above `expected` a newer
-database, `found` between 1 and 2 should not occur (it is upgraded instead).
+database, `found` between 1 and 3 is upgraded instead.
 
 | Table | Contents |
 |-------|----------|
 | `chats` | `id`, `title` (first user message, truncated to 100 chars), `model`, `created_at`, `updated_at` |
 | `prefix_hashes` | `hash` → `chat_id`, `len` (message count the hash covers); a chat's frontier is its `MAX(len)` row |
-| `requests` | one row per logged request: `chat_id`, `ts`, `method`, `path`, `model`, `stream`, `status`, `duration_ms`, `error`, `response_assembled` |
+| `requests` | one row per logged request: `chat_id`, `ts`, `method`, `path`, `model`, `stream`, `status`, `duration_ms`, `error`, `response_assembled`, `response_model`, `usage` |
 | `raw` | `request_body` (original bytes **before** `extraBody` injection) and `response_body` (full raw response; for streaming, the concatenated SSE bytes) |
 | `messages` | normalized per-chat conversation, one row per message: `seq`, `role`, `message_json` (full canonical message), `content`, `tool_calls`, `tool_call_id`, `name`, `source` (`history`/`response`), `request_id` |
-| `decision_requests` | one row per request served by the Decisions endpoint: `ts`, `path`, `model`, `status`, `duration_ms`, `error`, `provider`, `attempts`, `state`, `questions`, `answers`, `request_body`, `response_body` |
+| `decision_requests` | one row per request served by the Decisions endpoint: `ts`, `path`, `model`, `status`, `duration_ms`, `error`, `provider`, `attempts`, `state`, `questions`, `answers`, `response_model`, `usage`, `request_body`, `response_body` |
 
 `response_assembled` holds the assistant message reconstructed from the exchange: parsed SSE
 deltas (content, tool calls, finish reason) for streams, or `choices[0].message` for JSON
 responses. `NULL` when the response could not be parsed.
+
+`model` is what the client asked for; `response_model` is what the reply says served it — a dated
+version, or the model a router picked — and `usage` is the reply's `usage` object as JSON text
+(token counts, and `cost` where the upstream reports one: OpenRouter adds the credits it charged).
+Both are read from the reply only — for streams out of the chunks, `usage` being the one of the
+last chunk that carries it, before `[DONE]` — and are `NULL` when the reply has neither (a failed
+exchange, an error body). **The proxy never asks for them**: it adds no `usage` or
+`stream_options` to a request. What a reply carries is the upstream's call — OpenRouter includes
+usage in every reply, streams included (its `usage: {include: true}` and
+`stream_options.include_usage` are deprecated no-ops); an upstream that follows OpenAI's convention
+sends it on a stream only when the client set `stream_options.include_usage`.
 
 The `messages` table mirrors each chat's conversation. Request histories are diff-appended in
 first-seen order (this is how tool **results** — `role=tool` messages — are captured, since they
@@ -413,6 +427,17 @@ WHERE r.chat_id = 42 ORDER BY r.id;
 SELECT id, response_assembled FROM requests
 WHERE chat_id = 42 AND response_assembled IS NOT NULL ORDER BY id;
 
+-- What served each request and what it cost (NULL without a reported usage)
+SELECT id, model, response_model,
+       json_extract(usage, '$.prompt_tokens') AS prompt_tokens,
+       json_extract(usage, '$.completion_tokens') AS completion_tokens,
+       json_extract(usage, '$.cost') AS cost_usd
+FROM requests WHERE chat_id = 42 ORDER BY id;
+
+-- Cost of every chat, summed from the replies' reported usage
+SELECT chat_id, COUNT(*) AS requests, SUM(json_extract(usage, '$.cost')) AS cost_usd
+FROM requests GROUP BY chat_id ORDER BY cost_usd DESC;
+
 -- The raw streamed bytes of one exchange
 SELECT response_body FROM raw WHERE request_id = 7;
 
@@ -438,6 +463,10 @@ no request that reached the proxy is lost:
 - **Projections:** `state` and `questions` are the request's fields as compact JSON text (`NULL`
   when absent or `null`, kept in whatever shape they came); `answers` is the reply's `answers`
   object and `error` its `error.message` on a failed reply.
+- **Reply metadata:** `response_model` is the `model` the reply names — the model that actually
+  served an `anyModel` request, where `model` is only the alias — and `usage` the reply's `usage`
+  object (`input_tokens`, `output_tokens` and the `cost` in credits that OpenRouter charges). Both
+  are `NULL` on a failed reply.
 - **Raw bodies:** `request_body` is the request exactly as received, `response_body` the JSON reply
   exactly as sent. `duration_ms` covers the whole exchange, arrival to reply.
 
@@ -446,8 +475,9 @@ are awaited before the response is returned, and both are best-effort — a data
 `tracing` warning and never affects the response.
 
 ```sql
--- The latest decisions requests, newest first
-SELECT id, ts, model, status, provider, attempts, duration_ms, error, answers
+-- The latest decisions requests, newest first: the alias asked, the model that answered, the cost
+SELECT id, ts, model, response_model, status, provider, attempts, duration_ms, error,
+       json_extract(usage, '$.cost') AS cost_usd, answers
 FROM decision_requests ORDER BY id DESC LIMIT 20;
 ```
 
@@ -528,6 +558,10 @@ remembered `4xx`; `502`/`504` once every provider failed; a specific model never
 the client contract (request validation, envelope unwrapping, per-provider keys, origin-relative
 paths, several configured routes with `405`, and completions still going through the catch-all).
 Decisions logging tests (`tests/decisions_logging_tests.rs`) cover the row a request leaves (its
-fields, both raw bodies, a fallback, an exhausted chain, rejections with `0` attempts, a request
-visible while in flight), the isolation between the completions and the decisions tables, and the
-in-place upgrade of a version 2 database (plus the rejection of a newer one).
+fields, both raw bodies, the answering model and usage, a fallback, an exhausted chain, rejections
+with `0` attempts, a request visible while in flight), the isolation between the completions and
+the decisions tables, and the in-place upgrade of a version 2 database (plus the rejection of a
+newer one). Reply-metadata tests (`tests/usage_logging_tests.rs`) cover the reply's `model` and
+`usage` ending up in the `requests` row for a non-streaming reply and for a stream the client asked
+usage for, a stream without a usage chunk, a failed exchange — and that the forwarded body is the
+client's own (nothing asked for on its behalf).

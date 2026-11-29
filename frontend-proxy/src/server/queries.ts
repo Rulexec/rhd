@@ -37,6 +37,8 @@ interface RequestRow {
   duration_ms: number | null;
   error: string | null;
   has_assembled: number;
+  response_model: string | null;
+  usage: string | null;
 }
 
 interface RequestDetailRow extends RequestRow {
@@ -59,6 +61,8 @@ interface DecisionRow {
   state: string | null;
   questions: string | null;
   answers: string | null;
+  response_model: string | null;
+  usage: string | null;
 }
 
 interface DecisionDetailRow extends DecisionRow {
@@ -68,7 +72,8 @@ interface DecisionDetailRow extends DecisionRow {
 
 /** The summary columns of a decisions request, without its raw bodies. */
 const DECISION_SUMMARY_COLUMNS = `
-  id, ts, path, model, status, duration_ms, error, provider, attempts, state, questions, answers
+  id, ts, path, model, status, duration_ms, error, provider, attempts, state, questions, answers,
+  response_model, usage
 `;
 
 function toChatSummary(row: ChatRow): ChatSummary {
@@ -94,7 +99,8 @@ function toRequestSummary(row: RequestRow): RequestSummary {
     status: row.status,
     durationMs: row.duration_ms,
     error: row.error,
-    hasAssembled: row.has_assembled === 1
+    hasAssembled: row.has_assembled === 1,
+    ...toReplyMeta(row)
   };
 }
 
@@ -115,8 +121,26 @@ function toDecisionSummary(row: DecisionRow): DecisionSummary {
     attempts: row.attempts,
     state: parseJsonText(row.state),
     questions: parseJsonText(row.questions),
-    answers: parseJsonText(row.answers)
+    answers: parseJsonText(row.answers),
+    ...toReplyMeta(row)
   };
+}
+
+/** A non-array object. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * What the reply said about itself (schema v4): the model it names, its
+ * `usage` parsed back into a value, and `usage.cost` as a plain number — the
+ * price of the request as the upstream reports it. A missing, non-object or
+ * non-numeric cost reads as null; nothing is ever estimated from token counts.
+ */
+function toReplyMeta(row: { response_model: string | null; usage: string | null }) {
+  const usage = parseJsonText(row.usage);
+  const cost = isRecord(usage) && typeof usage.cost === 'number' ? usage.cost : null;
+  return { responseModel: row.response_model, usage, cost };
 }
 
 /**
@@ -167,7 +191,7 @@ export function listRequests(db: Database.Database, chatId: number): RequestSumm
   }
   const stmt = db.prepare(`
     SELECT id, chat_id, ts, method, path, model, stream, status, duration_ms, error,
-           response_assembled IS NOT NULL AS has_assembled
+           response_assembled IS NOT NULL AS has_assembled, response_model, usage
     FROM requests
     WHERE chat_id = ?
     ORDER BY id ASC
@@ -252,7 +276,7 @@ export function getRequestDetail(db: Database.Database, requestId: number): Requ
   const row = db.prepare(`
     SELECT r.id, r.chat_id, r.ts, r.method, r.path, r.model, r.stream, r.status,
            r.duration_ms, r.error, r.response_assembled IS NOT NULL AS has_assembled,
-           r.response_assembled,
+           r.response_assembled, r.response_model, r.usage,
            raw.request_body, raw.response_body
     FROM requests r
     JOIN raw ON raw.request_id = r.id

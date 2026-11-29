@@ -97,8 +97,11 @@ packages/rhd_ai_proxy/
 │       ├── sse.rs                # Assembling assistant messages from SSE responses
 │       ├── decisions.rs          # Decisions logging: `decision_requests` row on arrival, completed with the reply
 │       ├── decisions_tests.rs    # Unit tests for decisions.rs (in a sibling file to stay under 400 lines)
+│       ├── response_meta.rs      # What a reply says about itself: its `model` and `usage`, read from a JSON body or an SSE stream
 │       ├── schema.rs             # DDL, schema version stamping, in-place upgrade of a stamped older version, open-time version guard
-│       └── db.rs                 # LoggingDb: connections, record_request transaction, queries
+│       ├── schema_tests.rs       # Unit tests for schema.rs (v3/v2 upgrade shapes; in a sibling file to stay under 400 lines)
+│       ├── db.rs                 # LoggingDb: connections, record_request transaction, queries
+│       └── db_tests.rs           # Unit tests for db.rs (in a sibling file to stay under 400 lines)
 ├── tests/
 │   ├── proxy_tests.rs            # E2E: proxy in front of local upstreams
 │   ├── retry_tests.rs            # E2E: proxy.retry (timeout + transparent retry)
@@ -107,9 +110,10 @@ packages/rhd_ai_proxy/
 │   ├── logging_tests.rs          # E2E: chat logging
 │   ├── decisions_tests.rs        # E2E: provider chain and failover of the Decisions endpoint
 │   ├── decisions_contract_tests.rs # E2E: Decisions client contract (validation, normalization, keys, paths)
-│   ├── decisions_logging_tests.rs  # E2E: the `decision_requests` row a request leaves; v2 → v3 upgrade
+│   ├── decisions_logging_tests.rs  # E2E: the `decision_requests` row a request leaves; v2 → current upgrade
+│   ├── usage_logging_tests.rs      # E2E: a reply's `model` and `usage` in the `requests` row; nothing asked of the upstream
 │   └── decisions_support/
-│       └── mod.rs                # Shared harness: a scripted upstream and a proxy in front of it (optionally with logging)
+│       └── mod.rs                # Shared harness: a scripted upstream and a proxy in front of it (optionally with logging); the v2 schema fixture
 ├── README.md                     # User docs: config, retry, rate limit, Decisions endpoint, chat + decisions logging
 └── proxy.example.yaml            # Annotated example config
 

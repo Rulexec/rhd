@@ -86,6 +86,8 @@ describe('listRequests', () => {
       status: 200,
       durationMs: 1234,
       responseAssembled: '{"role":"assistant","content":"Hi!"}',
+      responseModel: 'z-ai/glm-5.3-20260927',
+      usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, cost: 0.000042 },
       requestBody: '{"messages":[]}',
       responseBody: 'data: {"choices":[]}\n\ndata: [DONE]\n\n'
     });
@@ -119,7 +121,12 @@ describe('listRequests', () => {
       status: 200,
       durationMs: 1234,
       error: null,
-      hasAssembled: true
+      hasAssembled: true,
+      // What the reply reported (schema v4): the model that served the
+      // request, its usage, and the cost as a plain number.
+      responseModel: 'z-ai/glm-5.3-20260927',
+      usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, cost: 0.000042 },
+      cost: 0.000042
     });
 
     expect(requests[1]).toMatchObject({
@@ -128,14 +135,56 @@ describe('listRequests', () => {
       status: null,
       durationMs: null,
       error: null,
-      hasAssembled: false
+      hasAssembled: false,
+      responseModel: null,
+      usage: null,
+      cost: null
     });
     expect(requests[2]).toMatchObject({
       id: erroredId,
       status: 502,
       error: 'upstream unreachable',
-      hasAssembled: false
+      hasAssembled: false,
+      responseModel: null,
+      usage: null,
+      cost: null
     });
+  });
+
+  it('reads no cost from a usage without a numeric one, and passes corrupt JSON through', () => {
+    const fixture = newFixture();
+    const chatId = seedChat(fixture.db, 'odd usage');
+    const noCost = seedRequest(fixture.db, {
+      chatId,
+      model: 'm',
+      usage: { prompt_tokens: 12, completion_tokens: 3 },
+      requestBody: '{"messages":[]}'
+    });
+    const stringCost = seedRequest(fixture.db, {
+      chatId,
+      model: 'm',
+      usage: { cost: 'cheap' },
+      requestBody: '{"messages":[]}'
+    });
+    // A usage column that is not JSON, as a database written by hand could hold.
+    const corrupt = Number(
+      fixture.db
+        .prepare(
+          'INSERT INTO requests (chat_id, ts, method, path, stream, response_model, usage) VALUES (?, ?, ?, ?, 0, ?, ?)'
+        )
+        .run(chatId, '2026-09-27T10:00:00+00:00', 'POST', '/v1/chat/completions', 'm', 'not json')
+        .lastInsertRowid
+    );
+
+    const requests = listRequests(fixture.db, chatId)!;
+    expect(requests.map((request) => request.id)).toEqual([noCost, stringCost, corrupt]);
+    expect(requests.map((request) => request.cost)).toEqual([null, null, null]);
+    expect(requests.map((request) => request.usage)).toEqual([
+      { prompt_tokens: 12, completion_tokens: 3 },
+      { cost: 'cheap' },
+      'not json'
+    ]);
+    expect(requests[2]).toMatchObject({ id: corrupt, responseModel: 'm' });
   });
 
   it('returns null for an unknown chat id', () => {
@@ -400,6 +449,8 @@ describe('getRequestDetail', () => {
       status: 200,
       durationMs: 999,
       responseAssembled: '{"role":"assistant","content":"Hi"}',
+      responseModel: 'z-ai/glm-5.3-20260927',
+      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6, cost: 0.00001 },
       requestBody,
       responseBody
     });
@@ -412,7 +463,11 @@ describe('getRequestDetail', () => {
       stream: true,
       status: 200,
       durationMs: 999,
-      hasAssembled: true
+      hasAssembled: true,
+      // The detail's summary carries the reply metadata like the list does.
+      responseModel: 'z-ai/glm-5.3-20260927',
+      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6, cost: 0.00001 },
+      cost: 0.00001
     });
     expect(detail.requestBody).toBe(requestBody);
     expect(detail.responseBody).toBe(responseBody);

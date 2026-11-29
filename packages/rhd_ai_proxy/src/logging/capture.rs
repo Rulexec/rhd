@@ -14,6 +14,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::logging::chat_match::extract_candidate;
 use crate::logging::db::{now_rfc3339, LoggingDb, NewRequest, RequestCompletion};
+use crate::logging::response_meta::{response_meta_json, response_meta_sse};
 use crate::logging::sse::{assemble_sse_message, extract_message_json};
 use crate::timing::ExchangeTimings;
 
@@ -170,6 +171,13 @@ async fn finish_logging(
         assemble_sse_message(&response_body)
     }
     .map(|value| value.to_string());
+    // What the reply says about itself, read from the same bytes by the same
+    // JSON-or-SSE rule as the assembled message.
+    let meta = if response_is_json {
+        response_meta_json(&response_body)
+    } else {
+        response_meta_sse(&response_body)
+    };
     let duration_ms = ctx.started.elapsed().as_millis() as i64;
     let db = ctx.db;
     let request_id = ctx.request_id;
@@ -186,6 +194,8 @@ async fn finish_logging(
                 error,
                 response_body,
                 response_assembled: assembled,
+                response_model: meta.model,
+                usage: meta.usage,
             },
         )
     })

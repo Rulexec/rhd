@@ -23,6 +23,7 @@ pub mod classify;
 pub mod db;
 pub mod decisions;
 pub mod messages;
+pub mod response_meta;
 pub mod schema;
 pub mod sse;
 

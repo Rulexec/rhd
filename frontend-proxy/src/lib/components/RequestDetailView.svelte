@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { RequestDetail } from '../../lib/api/schemas.js';
+  import { formatUsage } from '../../util/usage.js';
   import RawBodyView from './RawBodyView.svelte';
   import commonStyles from '../styles/common.module.css';
 
@@ -12,6 +13,13 @@
 
   type Tab = 'assembled' | 'request' | 'response';
   let activeTab: Tab = $state('request');
+
+  // What the reply said about itself: the model that served the request and
+  // what it cost. Either part is shown only when the reply reported it.
+  let servedBy = $derived(requestDetail.summary.responseModel);
+  let usageText = $derived(
+    formatUsage(requestDetail.summary.usage, requestDetail.summary.cost)
+  );
 
   const tabs: { id: Tab; label: string }[] = [
     { id: 'request', label: 'Raw Request' },
@@ -44,6 +52,14 @@
       · <span class="{commonStyles['text-error']}">{requestDetail.summary.error}</span>
     {/if}
   </div>
+
+  {#if servedBy !== null || usageText !== null}
+    <div class="request-detail-meta {commonStyles['text-muted']}" data-testid="request-usage">
+      {#if servedBy !== null}served by <span class="served-model">{servedBy}</span>{/if}
+      {#if servedBy !== null && usageText !== null} · {/if}
+      {#if usageText !== null}{usageText}{/if}
+    </div>
+  {/if}
 
   <div class="request-detail-tabs" role="tablist">
     {#each tabs as tab (tab.id)}
@@ -95,6 +111,10 @@
 
   .request-detail-meta {
     font-size: var(--font-size-xs);
+  }
+
+  .served-model {
+    color: var(--color-text);
   }
 
   .request-detail-tabs {

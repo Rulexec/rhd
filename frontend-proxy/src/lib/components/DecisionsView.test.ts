@@ -22,6 +22,9 @@ const decision = (id: number, overrides: Partial<DecisionSummary> = {}): Decisio
   state: 'charged twice',
   questions: QUESTIONS,
   answers: ANSWERS,
+  responseModel: null,
+  usage: null,
+  cost: null,
   ...overrides
 });
 
@@ -158,6 +161,35 @@ describe('DecisionsView', () => {
       // Success is not painted as a failure.
       expect(container.querySelector('.st-ok')?.textContent).toBe('200');
       expect(container.querySelector('.st-error')).toBeNull();
+    });
+
+    it('should name the model that served an any request, and show the price it reported', () => {
+      const { store } = createMockStore({
+        decisions: [
+          decision(1, {
+            responseModel: 'typesafe/jev-1.14',
+            usage: { input_tokens: 475, output_tokens: 74, cost: 0.00001995 },
+            cost: 0.00001995
+          }),
+          // Nothing reported (a request logged before schema v4): no arrow, no price.
+          decision(2),
+          // The reply names the requested model itself: nothing to point out.
+          decision(3, { model: 'model-a', responseModel: 'model-a', cost: 0.5 })
+        ]
+      });
+
+      const { getAllByTestId, getAllByText } = render(DecisionsViewHarness, { props: { store } });
+
+      // The alias asked stays visible; the answering model is named under it.
+      expect(getAllByText('any')).toHaveLength(2);
+      const models = getAllByTestId('decision-model');
+      expect(models).toHaveLength(1);
+      expect(models[0]!.textContent).toContain('→ typesafe/jev-1.14');
+
+      const costs = getAllByTestId('decision-cost');
+      expect(costs).toHaveLength(2);
+      expect(costs[0]!.textContent).toContain('475 in · 74 out · $0.00001995');
+      expect(costs[1]!.textContent).toContain('$0.5');
     });
 
     it('should render a string state as plain text and object values as pretty JSON', () => {

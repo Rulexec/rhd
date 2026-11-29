@@ -16,7 +16,10 @@ const detail: DecisionDetail = {
     attempts: 1,
     state: 'charged twice',
     questions: { refund: { type: 'noul' } },
-    answers: { refund: { type: 'noul', noul: 0.8 } }
+    answers: { refund: { type: 'noul', noul: 0.8 } },
+    responseModel: null,
+    usage: null,
+    cost: null
   },
   requestBody: '{"model":"any","state":"charged twice","questions":{"refund":{"type":"noul"}}}',
   responseBody: '{"id":"dec-1-0","provider":"alpha","answers":{"refund":{"noul":0.8}}}'
@@ -28,7 +31,7 @@ afterEach(() => {
 
 describe('DecisionDetailView', () => {
   it('should render the request id, path, model, status and provider', () => {
-    const { getByTestId } = render(DecisionDetailViewHarness, {
+    const { getByTestId, queryByTestId } = render(DecisionDetailViewHarness, {
       props: { decisionDetail: detail, onClose: vi.fn() }
     });
 
@@ -38,6 +41,30 @@ describe('DecisionDetailView', () => {
     expect(text).toContain('any');
     expect(text).toContain('200');
     expect(text).toContain('alpha');
+    // Nothing reported (nulls): no serving model and no usage line.
+    expect(text).not.toContain('served by');
+    expect(queryByTestId('decision-usage')).toBeNull();
+  });
+
+  it('should name the model that served the request and its usage, when reported', () => {
+    const served: DecisionDetail = {
+      ...detail,
+      summary: {
+        ...detail.summary,
+        responseModel: 'typesafe/jev-1.14',
+        usage: { input_tokens: 475, output_tokens: 74, cost: 0.00001995 },
+        cost: 0.00001995
+      }
+    };
+
+    const { getByTestId } = render(DecisionDetailViewHarness, {
+      props: { decisionDetail: served, onClose: vi.fn() }
+    });
+
+    const text = getByTestId('decision-detail').textContent ?? '';
+    expect(text).toContain('any');
+    expect(text).toContain('served by typesafe/jev-1.14');
+    expect(getByTestId('decision-usage').textContent).toContain('475 in · 74 out · $0.00001995');
   });
 
   it('should show both the request body and the response body, pretty-printed', () => {

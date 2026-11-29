@@ -17,6 +17,27 @@ export const ChatSummarySchema = z.object({
 });
 export type ChatSummary = z.infer<typeof ChatSummarySchema>;
 
+/**
+ * What the reply said about itself (schema v4 columns, shared by completions and
+ * Decisions requests). The proxy never asks the upstream for any of it: what
+ * is present depends on the upstream and on the reply.
+ */
+const ReplyMetaFields = {
+  /**
+   * The `model` named by the reply — the one that actually served the request
+   * (a dated version, the model a router picked, the answering provider's model
+   * behind an `anyModel` alias). Null without a reply naming one.
+   */
+  responseModel: z.string().nullable(),
+  /** The reply's `usage` as the upstream sent it, parsed; null when it has none. */
+  usage: z.unknown(),
+  /**
+   * `usage.cost` as a number, in the upstream's unit (OpenRouter: credits,
+   * pegged to USD). Null without a reported cost — nothing is ever estimated.
+   */
+  cost: z.number().nullable()
+};
+
 /** One logged request (requests table row, no bodies). */
 export const RequestSummarySchema = z.object({
   id: z.number().int(),
@@ -24,12 +45,14 @@ export const RequestSummarySchema = z.object({
   ts: z.string(),
   method: z.string(),
   path: z.string(),
+  /** The `model` as requested. */
   model: z.string().nullable(),
   stream: z.boolean(),
   status: z.number().int().nullable(),
   durationMs: z.number().int().nullable(),
   error: z.string().nullable(),
-  hasAssembled: z.boolean()
+  hasAssembled: z.boolean(),
+  ...ReplyMetaFields
 });
 export type RequestSummary = z.infer<typeof RequestSummarySchema>;
 
@@ -134,7 +157,8 @@ export const DecisionSummarySchema = z.object({
   /** The request's `questions`: question key → question. */
   questions: z.unknown(),
   /** The reply's `answers`: question key → answer. */
-  answers: z.unknown()
+  answers: z.unknown(),
+  ...ReplyMetaFields
 });
 export type DecisionSummary = z.infer<typeof DecisionSummarySchema>;
 

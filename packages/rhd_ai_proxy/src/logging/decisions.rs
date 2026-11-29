@@ -14,6 +14,7 @@ use rusqlite::{params, TransactionBehavior};
 use serde_json::Value;
 
 use crate::logging::db::{now_rfc3339, LoggingDb, LoggingError};
+use crate::logging::response_meta::{json_field, response_meta_json, text_field};
 use crate::timing::ExchangeTimings;
 
 /// A decisions request being logged, from its arrival row to its reply.
@@ -48,6 +49,12 @@ pub struct DecisionCompletion {
     pub provider: Option<String>,
     /// Providers tried; `0` when the proxy rejected the request.
     pub attempts: u32,
+    /// The `model` named by the reply — the model that served the request when
+    /// the requested one is the `anyModel` alias; `None` without an answer.
+    pub response_model: Option<String>,
+    /// The reply's `usage` as compact JSON text (`input_tokens`, `output_tokens`,
+    /// `cost` in the OpenRouter shape); `None` when it carries none.
+    pub usage: Option<String>,
     /// Compact JSON text of the reply's `answers`; `None` when absent or `null`.
     pub answers: Option<String>,
     /// The JSON reply exactly as sent.
@@ -87,19 +94,6 @@ fn reply_fields(reply: &[u8]) -> (Option<String>, Option<String>) {
     };
     let message = body.get("error").and_then(|error| error.get("message"));
     (json_field(body.get("answers")), text_field(message))
-}
-
-/// A string value; an absent or non-string value reads as absent.
-fn text_field(value: Option<&Value>) -> Option<String> {
-    value.and_then(Value::as_str).map(str::to_string)
-}
-
-/// A value as compact JSON text; an absent or `null` value reads as absent.
-fn json_field(value: Option<&Value>) -> Option<String> {
-    match value {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.to_string()),
-    }
 }
 
 /// Starts logging a decisions request: inserts its arrival row. Returns `None`
@@ -154,12 +148,15 @@ pub async fn finish_decision_logging(
         return;
     };
     let (answers, error) = reply_fields(reply);
+    let meta = response_meta_json(reply);
     let completion = DecisionCompletion {
         status,
         duration_ms: log.started.elapsed().as_millis() as i64,
         error,
         provider: provider.map(str::to_string),
         attempts,
+        response_model: meta.model,
+        usage: meta.usage,
         answers,
         response_body: reply.to_vec(),
     };
@@ -217,8 +214,8 @@ impl LoggingDb {
     }
 
     /// Completes the row of a decisions request in one transaction: status,
-    /// timing, the answering provider, the attempts, the projected `answers` /
-    /// `error.message` and the raw reply.
+    /// timing, the answering provider, the attempts, the reply's `model`, its
+    /// projected `answers` / `error.message` and `usage`, and the raw reply.
     pub fn complete_decision(
         &self,
         request_id: i64,
@@ -232,7 +229,7 @@ impl LoggingDb {
         tx.execute(
             "UPDATE decision_requests
              SET status = ?2, duration_ms = ?3, error = ?4, provider = ?5, attempts = ?6,
-                 answers = ?7, response_body = ?8
+                 answers = ?7, response_body = ?8, response_model = ?9, usage = ?10
              WHERE id = ?1",
             params![
                 request_id,
@@ -242,7 +239,9 @@ impl LoggingDb {
                 completion.provider,
                 i64::from(completion.attempts),
                 completion.answers,
-                completion.response_body
+                completion.response_body,
+                completion.response_model,
+                completion.usage
             ],
         )?;
         tx.commit()?;

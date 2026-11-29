@@ -19,42 +19,6 @@ use decisions_support::*;
 /// Timeout of every attempt: short, so the hang test stays fast.
 const TIMEOUT_SECS: u64 = 1;
 
-/// The logging schema as version 2 wrote it: no `decision_requests` table.
-const V2_SCHEMA: &str = "
-CREATE TABLE chats (
-    id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE prefix_hashes (
-    hash BLOB PRIMARY KEY,
-    chat_id INTEGER NOT NULL REFERENCES chats(id),
-    len INTEGER NOT NULL);
-CREATE INDEX idx_prefix_hashes_chat ON prefix_hashes(chat_id, len);
-CREATE TABLE requests (
-    id INTEGER PRIMARY KEY,
-    chat_id INTEGER NOT NULL REFERENCES chats(id),
-    ts TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, model TEXT,
-    stream INTEGER NOT NULL DEFAULT 0, status INTEGER, duration_ms INTEGER, error TEXT,
-    response_assembled TEXT);
-CREATE TABLE raw (
-    request_id INTEGER PRIMARY KEY REFERENCES requests(id),
-    request_body BLOB NOT NULL,
-    response_body BLOB);
-CREATE TABLE messages (
-    id INTEGER PRIMARY KEY,
-    chat_id INTEGER NOT NULL REFERENCES chats(id),
-    seq INTEGER NOT NULL,
-    role TEXT NOT NULL,
-    message_json TEXT NOT NULL,
-    content TEXT,
-    tool_calls TEXT,
-    tool_call_id TEXT,
-    name TEXT,
-    source TEXT NOT NULL CHECK (source IN ('history', 'response')),
-    request_id INTEGER NOT NULL REFERENCES requests(id),
-    UNIQUE (chat_id, seq));
-CREATE INDEX idx_requests_chat ON requests(chat_id, id);
-";
-
 // ─── Helpers ───
 
 fn temp_logging_dir(name: &str) -> PathBuf {
@@ -111,6 +75,8 @@ struct Row {
     state: Option<String>,
     questions: Option<String>,
     answers: Option<String>,
+    response_model: Option<String>,
+    usage: Option<String>,
     request_body: Vec<u8>,
     response_body: Option<Vec<u8>>,
 }
@@ -119,7 +85,7 @@ struct Row {
 fn rows(conn: &Connection) -> Vec<Row> {
     conn.prepare(
         "SELECT path, model, status, duration_ms, error, provider, attempts,
-                state, questions, answers, request_body, response_body
+                state, questions, answers, response_model, usage, request_body, response_body
          FROM decision_requests ORDER BY id",
     )
     .unwrap()
@@ -135,8 +101,10 @@ fn rows(conn: &Connection) -> Vec<Row> {
             state: row.get(7)?,
             questions: row.get(8)?,
             answers: row.get(9)?,
-            request_body: row.get(10)?,
-            response_body: row.get(11)?,
+            response_model: row.get(10)?,
+            usage: row.get(11)?,
+            request_body: row.get(12)?,
+            response_body: row.get(13)?,
         })
     })
     .unwrap()
@@ -179,6 +147,11 @@ async fn logs_a_successful_request_with_its_fields_and_both_bodies() {
     assert_eq!(row.answers, Some(reply["answers"].to_string()));
     assert_eq!(row.request_body, serde_json::to_vec(&sent).unwrap());
     assert_eq!(row.response_body, Some(received));
+    // `any` requested: the row names the model that actually answered, and
+    // the reply's usage (its cost included).
+    assert_eq!(row.response_model.as_deref(), reply["model"].as_str());
+    assert_eq!(row.response_model.as_deref(), Some("model-a"));
+    assert_eq!(row.usage, Some(reply["usage"].to_string()));
     assert!(row.duration_ms.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -203,6 +176,8 @@ async fn logs_the_answering_provider_and_every_attempt_of_a_fallback() {
     assert_eq!(row.provider.as_deref(), Some("beta"), "the second provider answered");
     assert_eq!(row.attempts, Some(2));
     assert_eq!(row.error, None);
+    // The model that answered is the fallback's, not the first provider's.
+    assert_eq!(row.response_model.as_deref(), Some("model-b"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -227,6 +202,7 @@ async fn logs_an_exhausted_chain_with_the_upstream_error() {
     assert_eq!(row.attempts, Some(2));
     assert_eq!(row.answers, None);
     assert_eq!(row.error.as_deref(), Some("upstream unavailable"));
+    assert_eq!((row.response_model.clone(), row.usage.clone()), (None, None));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -360,6 +336,16 @@ async fn a_v2_logging_database_is_upgraded_by_the_proxy_and_a_newer_one_is_rejec
         )
         .unwrap();
     assert_eq!(kept, 1, "the chat row survives the upgrade");
+    // The pre-existing requests table gained the version 4 columns.
+    let added: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('requests')
+             WHERE name IN ('response_model', 'usage')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(added, 2);
 
     // And the upgraded database accepts a decisions row next to the chat.
     let response = post_decisions(port, &request_body("any")).await;

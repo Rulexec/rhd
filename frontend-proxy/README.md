@@ -19,13 +19,14 @@ build story. The viewer never writes to the logging database.
 as `proxy.logging.path` in the proxy YAML. The dev server refuses to start without it (the error
 names the variable and what it must point at); it also aborts with a hint when the directory
 exists but holds no `chats.sqlite3` yet (run the proxy once with logging enabled first), and
-when the database's schema version (`PRAGMA user_version`) is anything other than 3:
+when the database's schema version (`PRAGMA user_version`) is anything other than 4:
 
-- **2** — an older database. Start `rhd_ai_proxy` once with a current build: it upgrades an older
-  database in place (adds `decision_requests`, touches nothing else), then reload this viewer.
+- **2 or 3** — an older database. Start `rhd_ai_proxy` once with a current build: it upgrades an
+  older database in place (adds what is missing; for v3 that is the `response_model` and `usage`
+  columns, with NULL for existing rows), then reload this viewer.
 - **0** — an unversioned database from before versioning. The proxy rejects it too: delete or move
   the file, then run the proxy once with logging enabled to start a fresh one.
-- **newer than 3** — written by a newer `rhd_ai_proxy`. Update this viewer; do **not** delete the file.
+- **newer than 4** — written by a newer `rhd_ai_proxy`. Update this viewer; do **not** delete the file.
 
 ```sh
 npm install
@@ -57,8 +58,12 @@ Relative paths resolve against `frontend-proxy/` (npm runs the dev script there)
   messages and assistant responses that made no tool calls. Click an entry to scroll the
   conversation to that turn (it flashes briefly).
 - Request timeline (below the conversation, **collapsed by default** — expand via its header):
-  time, model, SSE badge, status — HTTP code, ⏳ in-flight, ERR — and duration per request.
-  While collapsed with a request open, the header shows a `#N selected` hint.
+  time, model, SSE badge, status — HTTP code, ⏳ in-flight, ERR — duration, and **price** per
+  request. When the reply names another model than the one requested (a dated version, or what a
+  router picked), the row shows it as `requested → actual` (hover for both spelled out). The
+  price is what the upstream reported for that request (`usage.cost`, `$`-formatted, hover for the
+  raw usage); requests logged before schema v4, failed exchanges and replies without a usage show
+  no price. While collapsed with a request open, the header shows a `#N selected` hint.
 - Click a turn's `raw #N` button: the drill-down opens **inline right after that message**
   (or right after the ⏳/✗ tail) with three tabs — **Raw Request** (original bytes before
   `extraBody` injection), **Raw Response** (verbatim SSE for streams), and **Assembled
@@ -78,7 +83,10 @@ Relative paths resolve against `frontend-proxy/` (npm runs the dev script there)
   a long `state` does not stretch its row. A request still being served shows ⏳; a failed one
   shows its status in red and the reply's
   `error.message` under Results. Requests the proxy rejected itself (`400`, `404`) are listed too,
-  with 0 attempts.
+  with 0 attempts. Under the requested `model` the row names the model that actually served an
+  `any` request (`→ <model>`, the reply's own `model`), and under the duration its price and token
+  counts (`475 in · 74 out · $0.00002`) as the reply reported them — nothing for rows without a
+  reply or a reported usage.
 - The decisions list is **loaded lazily**: the newest 100 requests first, and the next 100 whenever
   you scroll to the bottom of the table (or press **Load more**). The footer shows how many of the
   logged requests are on screen. New requests logged while you scroll do not shift rows between
@@ -111,7 +119,7 @@ contract shared by the middleware and the browser client.
 ## Notes
 
 - Conversation reconstruction: the view renders the proxy's normalized `messages` table
-  (logging schema v3) — request histories diff-appended by the proxy plus assembled responses,
+  (logging schema v4) — request histories diff-appended by the proxy plus assembled responses,
   in seq order. The projection columns (`content`, `tool_calls`, `tool_call_id`, `name`) are
   parsed server-side, so tool calls and tool results render as first-class turns without
   touching raw bodies. Per-request assembled replies stay reachable via each timeline row's
@@ -121,12 +129,20 @@ contract shared by the middleware and the browser client.
 - Tail states: the chat's latest request appends ⏳ while in flight or ✗ with the proxy error
   when it failed; a completed request appends nothing (its response row already ends the
   conversation — a completion without a parseable assembly is visible via the drill-down).
-- Decisions tab: reads the proxy's `decision_requests` table (schema v3). The list endpoint
+- Decisions tab: reads the proxy's `decision_requests` table (schema v3, plus the v4 reply
+  columns). The list endpoint
   carries the projected `state`, `questions` and `answers` as parsed JSON and **no** bodies; the
   raw request and response bodies come from the detail endpoint of the row you open. A row whose
   `status` is null is still being served — or lost its reply when the proxy stopped. The list is
   paged (keyset, by id) so a database with thousands of requests stays fast to open; the chats
   list has no paging or filtering.
+- Price and serving model come from the reply alone (schema v4 columns `response_model` and
+  `usage`, in both request tables): the server maps them to `responseModel`, the parsed `usage`
+  and `cost` (= `usage.cost`, when it is a number). Nothing is computed or estimated from token
+  counts, and the proxy never asks an upstream for usage — a request shows a price only when its
+  reply carried one (OpenRouter reports it on every reply; elsewhere a stream carries `usage`
+  only when the client asked with `stream_options.include_usage`). Rows logged before v4 read
+  `null` and show nothing. Formatting lives in `src/util/usage.ts`.
 - Raw bodies cross the API as UTF-8 text (lossy on invalid bytes) and can be large — the O(N²)
   storage note in the proxy README applies; the views render them as plain preformatted text.
 - The database is opened in normal mode, not `readonly` (a WAL database cannot be opened

@@ -27,6 +27,9 @@ function decision(id: number, overrides: Partial<DecisionSummary> = {}): Decisio
     state: 'charged twice',
     questions: { refund: { type: 'noul', instructions: 'money back?' } },
     answers: { refund: { type: 'noul', noul: 0.8 } },
+    responseModel: null,
+    usage: null,
+    cost: null,
     ...overrides
   };
 }

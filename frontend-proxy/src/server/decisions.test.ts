@@ -65,6 +65,8 @@ afterEach(async () => {
 const STATE = 'I was charged twice for my subscription.';
 const QUESTIONS = { refund: { type: 'noul', instructions: 'Is a refund being asked for?' } };
 const ANSWERS = { refund: { type: 'noul', noul: 0.8 } };
+/** The usage of an OpenRouter decisions reply: tokens and the credits charged. */
+const USAGE = { input_tokens: 475, output_tokens: 74, cost: 0.00001995 };
 
 /** A completed request as the proxy logs it. */
 function completed(overrides: Partial<SeedDecision> = {}): SeedDecision {
@@ -80,6 +82,9 @@ function completed(overrides: Partial<SeedDecision> = {}): SeedDecision {
     state: STATE,
     questions: QUESTIONS,
     answers: ANSWERS,
+    // `any` requested; the reply names the answering provider's model and its usage.
+    responseModel: 'typesafe/jev-1.14',
+    usage: USAGE,
     requestBody: JSON.stringify({ model: 'any', state: STATE, questions: QUESTIONS }),
     responseBody: JSON.stringify({ id: 'dec-1-0', provider: 'alpha', answers: ANSWERS }),
     ...overrides
@@ -121,6 +126,7 @@ describe('listDecisions', () => {
     expect(Object.keys(decisions[0]!).sort()).toEqual([
       'answers',
       'attempts',
+      'cost',
       'durationMs',
       'error',
       'id',
@@ -128,9 +134,11 @@ describe('listDecisions', () => {
       'path',
       'provider',
       'questions',
+      'responseModel',
       'state',
       'status',
-      'ts'
+      'ts',
+      'usage'
     ]);
     const payload = JSON.stringify(decisions);
     expect(payload).not.toContain('requestBody');
@@ -154,8 +162,37 @@ describe('listDecisions', () => {
         attempts: 1,
         state: STATE,
         questions: QUESTIONS,
-        answers: ANSWERS
+        answers: ANSWERS,
+        responseModel: 'typesafe/jev-1.14',
+        usage: USAGE,
+        cost: 0.00001995
       }
+    ]);
+  });
+
+  it('reads no cost from a usage without a numeric one, and nothing from a corrupt column', () => {
+    const fixture = newFixture();
+    seedDecision(fixture.db, completed({ usage: { input_tokens: 3 } }));
+    seedDecision(fixture.db, completed({ usage: { cost: 'cheap' } }));
+    seedDecision(
+      fixture.db,
+      completed({ responseModel: null, usage: undefined, responseBody: null })
+    );
+    // A usage column that is not JSON, as a database written by hand could hold.
+    fixture.db.prepare('UPDATE decision_requests SET usage = ? WHERE id = 3').run('not json');
+
+    const decisions = listDecisions(fixture.db, FIRST_PAGE).decisions;
+    // Newest first: the corrupt column, the string cost, the cost-less usage.
+    expect(decisions.map((decision) => decision.cost)).toEqual([null, null, null]);
+    expect(decisions.map((decision) => decision.usage)).toEqual([
+      'not json',
+      { cost: 'cheap' },
+      { input_tokens: 3 }
+    ]);
+    expect(decisions.map((decision) => decision.responseModel)).toEqual([
+      null,
+      'typesafe/jev-1.14',
+      'typesafe/jev-1.14'
     ]);
   });
 
@@ -184,7 +221,10 @@ describe('listDecisions', () => {
         attempts: null,
         state: null,
         questions: null,
-        answers: null
+        answers: null,
+        responseModel: null,
+        usage: null,
+        cost: null
       }
     ]);
   });

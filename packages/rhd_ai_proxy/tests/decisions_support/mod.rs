@@ -26,6 +26,44 @@ pub use rhd_ai_proxy::config::{ApiKey, DecisionProvider};
 const PROVIDER_HEADER: &str = "x-ai-proxy-provider";
 const ATTEMPTS_HEADER: &str = "x-ai-proxy-attempts";
 
+/// The logging schema as version 2 wrote it: no `decision_requests` table,
+/// and no reply metadata on `requests`. The upgrade tests shape an old
+/// database with it.
+pub const V2_SCHEMA: &str = "
+CREATE TABLE chats (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE prefix_hashes (
+    hash BLOB PRIMARY KEY,
+    chat_id INTEGER NOT NULL REFERENCES chats(id),
+    len INTEGER NOT NULL);
+CREATE INDEX idx_prefix_hashes_chat ON prefix_hashes(chat_id, len);
+CREATE TABLE requests (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL REFERENCES chats(id),
+    ts TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, model TEXT,
+    stream INTEGER NOT NULL DEFAULT 0, status INTEGER, duration_ms INTEGER, error TEXT,
+    response_assembled TEXT);
+CREATE TABLE raw (
+    request_id INTEGER PRIMARY KEY REFERENCES requests(id),
+    request_body BLOB NOT NULL,
+    response_body BLOB);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL REFERENCES chats(id),
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    message_json TEXT NOT NULL,
+    content TEXT,
+    tool_calls TEXT,
+    tool_call_id TEXT,
+    name TEXT,
+    source TEXT NOT NULL CHECK (source IN ('history', 'response')),
+    request_id INTEGER NOT NULL REFERENCES requests(id),
+    UNIQUE (chat_id, seq));
+CREATE INDEX idx_requests_chat ON requests(chat_id, id);
+";
+
 /// The request the tests send: `model` plus the other documented fields, to
 /// check that everything but `model` reaches the upstream unchanged.
 pub fn request_body(model: &str) -> Value {

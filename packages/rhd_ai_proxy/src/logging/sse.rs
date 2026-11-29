@@ -138,7 +138,7 @@ impl ToolCallAccumulator {
 ///
 /// Events are separated by blank lines; `data:` lines within one event are joined with
 /// `\n` per the SSE spec; `data:` prefix and one optional leading space are stripped.
-fn sse_data_payloads(text: &str) -> std::vec::IntoIter<String> {
+pub(super) fn sse_data_payloads(text: &str) -> std::vec::IntoIter<String> {
     let normalized = text.replace("\r\n", "\n");
     normalized
         .split("\n\n")

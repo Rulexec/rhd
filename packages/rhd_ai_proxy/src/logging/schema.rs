@@ -2,13 +2,17 @@
 //!
 //! Schema version 2 introduced branch-aware chat identity (`prefix_hashes.len`) and
 //! the normalized `messages` table; version 3 adds the `decision_requests` table
-//! (one row per Decisions request). The version is stamped in `PRAGMA user_version`.
+//! (one row per Decisions request); version 4 adds `response_model` and `usage`
+//! to both `requests` and `decision_requests`. The version is stamped in
+//! `PRAGMA user_version`.
 //!
 //! A database stamped with an older version is upgraded in place when the proxy
 //! opens it: [`apply_schema`] re-applies the DDL — every statement is
 //! `CREATE … IF NOT EXISTS`, so existing tables are left alone and only what is
-//! missing is created — and stamps the new version. **Upgrades are additive**: a
-//! future change that alters existing tables needs an explicit step there. An
+//! missing is created — then runs the column additions a re-applied DDL cannot
+//! make on an existing table ([`add_v4_columns`]), and stamps the new version.
+//! **Upgrades are additive**: columns are only ever added (nullable, no default),
+//! and a change that alters existing columns needs an explicit step here. An
 //! unversioned (v1) file and a database written by a newer build are rejected.
 
 use std::path::Path;
@@ -16,7 +20,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS chats (
@@ -47,7 +51,13 @@ CREATE TABLE IF NOT EXISTS requests (
     status             INTEGER,
     duration_ms        INTEGER,
     error              TEXT,
-    response_assembled TEXT
+    response_assembled TEXT,
+    -- The `model` named by the reply: the dated version, or the model a router
+    -- or an `anyModel` chain actually picked. NULL without a reply.
+    response_model     TEXT,
+    -- The reply's `usage` object as compact JSON text; NULL when it has none
+    -- (a failed exchange, or a stream the client did not ask usage for).
+    usage              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS raw (
@@ -95,6 +105,11 @@ CREATE TABLE IF NOT EXISTS decision_requests (
     state         TEXT,
     questions     TEXT,
     answers       TEXT,
+    -- The `model` named by the reply, i.e. the model that served the request
+    -- when `model` above is the anyModel alias; NULL without an answer.
+    response_model TEXT,
+    -- The reply's `usage` object as compact JSON text; NULL when it has none.
+    usage         TEXT,
     -- The request exactly as received and the JSON reply exactly as sent.
     request_body  BLOB NOT NULL,
     response_body BLOB
@@ -102,6 +117,32 @@ CREATE TABLE IF NOT EXISTS decision_requests (
 
 CREATE INDEX IF NOT EXISTS idx_requests_chat ON requests(chat_id, id);
 ";
+
+/// The columns version 4 added to the two request tables.
+const V4_COLUMNS: [(&str, &str, &str); 4] = [
+    ("requests", "response_model", "TEXT"),
+    ("requests", "usage", "TEXT"),
+    ("decision_requests", "response_model", "TEXT"),
+    ("decision_requests", "usage", "TEXT"),
+];
+
+/// Adds the version 4 columns to tables that predate them. `CREATE … IF NOT
+/// EXISTS` leaves an existing table untouched, so a re-applied DDL cannot extend
+/// it; a table the DDL just created (v2 had no `decision_requests`) already has
+/// the columns and is skipped.
+fn add_v4_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, column, decl) in V4_COLUMNS {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let has_column = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.as_deref() == Ok(column));
+        drop(stmt);
+        if !has_column {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+        }
+    }
+    Ok(())
+}
 
 /// Applies the schema on a fresh database and enforces the version guard. The
 /// connection must already have WAL and foreign keys configured; `db_path` is the
@@ -127,9 +168,11 @@ pub fn apply_schema(
             Ok(())
         }
         // A stamped version below the current one is upgraded in place: re-apply
-        // the additive DDL (existing tables are left untouched) and stamp.
+        // the additive DDL (existing tables are left untouched), add the columns
+        // existing tables lack, and stamp.
         (found, true) if found > 0 && found < SCHEMA_VERSION => {
             conn.execute_batch(SCHEMA)?;
+            add_v4_columns(conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         }
@@ -144,138 +187,5 @@ pub fn apply_schema(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::logging::db::LoggingError;
-    use std::path::PathBuf;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rhd_ai_proxy_schema_test_{name}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn open_raw(dir: &Path) -> Connection {
-        Connection::open(dir.join("chats.sqlite3")).unwrap()
-    }
-
-    fn version_of(conn: &Connection) -> i64 {
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap()
-    }
-
-    #[test]
-    fn fresh_database_gets_schema_and_version_stamp() {
-        let dir = temp_dir("fresh");
-        let conn = open_raw(&dir);
-        apply_schema(&conn, &dir.join("chats.sqlite3")).unwrap();
-        assert_eq!(version_of(&conn), SCHEMA_VERSION);
-        // Idempotent on re-apply.
-        apply_schema(&conn, &dir.join("chats.sqlite3")).unwrap();
-        assert_eq!(version_of(&conn), SCHEMA_VERSION);
-
-        let tables: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
-                 ('chats', 'prefix_hashes', 'requests', 'raw', 'messages', 'decision_requests')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 6);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stamped_v2_database_is_upgraded_in_place() {
-        let dir = temp_dir("v2_upgrade");
-        let db_path = dir.join("chats.sqlite3");
-        let conn = open_raw(&dir);
-        apply_schema(&conn, &db_path).unwrap();
-        // Shape a v2 database: no decision_requests table, version stamped 2, a chat.
-        conn.execute_batch("DROP TABLE decision_requests;").unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
-        conn.execute_batch(
-            "INSERT INTO chats (title, model, created_at, updated_at)
-             VALUES ('kept', 'gpt-4o', 't0', 't0');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open_raw(&dir);
-        apply_schema(&conn, &db_path).unwrap();
-        assert_eq!(version_of(&conn), SCHEMA_VERSION);
-        let table_back: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
-                               AND name = 'decision_requests')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(table_back, 1);
-        let (titles, requests): (i64, i64) = conn
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM chats WHERE title = 'kept'),
-                        (SELECT COUNT(*) FROM decision_requests)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(titles, 1, "the existing chat survives the upgrade");
-        assert_eq!(requests, 0);
-
-        // Second call is a no-op: same version, same database objects.
-        let objects = |conn: &Connection| -> i64 {
-            conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
-                .unwrap()
-        };
-        let before = objects(&conn);
-        apply_schema(&conn, &db_path).unwrap();
-        assert_eq!(version_of(&conn), SCHEMA_VERSION);
-        assert_eq!(objects(&conn), before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn v1_database_without_version_is_rejected() {
-        let dir = temp_dir("v1");
-        let conn = open_raw(&dir);
-        conn.execute_batch(
-            "CREATE TABLE chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT,
-                                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open_raw(&dir);
-        match apply_schema(&conn, &dir.join("chats.sqlite3")) {
-            Err(LoggingError::IncompatibleSchema { path, found, .. }) => {
-                assert!(path.ends_with("chats.sqlite3"));
-                assert_eq!(found, 0);
-            }
-            other => panic!("expected IncompatibleSchema, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn future_schema_version_is_rejected() {
-        let dir = temp_dir("future");
-        let conn = open_raw(&dir);
-        apply_schema(&conn, &dir.join("chats.sqlite3")).unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
-        drop(conn);
-
-        let conn = open_raw(&dir);
-        assert!(matches!(
-            apply_schema(&conn, &dir.join("chats.sqlite3")),
-            Err(LoggingError::IncompatibleSchema { .. })
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "schema_tests.rs"]
+mod tests;

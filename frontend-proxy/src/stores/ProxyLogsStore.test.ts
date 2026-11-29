@@ -42,7 +42,10 @@ function requestSummary(chatId: number, id: number): RequestSummary {
     status: 200,
     durationMs: 42,
     error: null,
-    hasAssembled: true
+    hasAssembled: true,
+    responseModel: null,
+    usage: null,
+    cost: null
   };
 }
 

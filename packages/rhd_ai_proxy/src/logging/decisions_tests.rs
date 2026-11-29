@@ -140,6 +140,8 @@ struct Stored {
     state: Option<String>,
     questions: Option<String>,
     answers: Option<String>,
+    response_model: Option<String>,
+    usage: Option<String>,
     request_body: Vec<u8>,
     response_body: Option<Vec<u8>>,
 }
@@ -148,7 +150,7 @@ fn stored(db: &LoggingDb, request_id: i64) -> Stored {
     let conn = db.conn_for_tests();
     conn.query_row(
         "SELECT ts, path, model, status, duration_ms, error, provider, attempts,
-                state, questions, answers, request_body, response_body
+                state, questions, answers, response_model, usage, request_body, response_body
          FROM decision_requests WHERE id = ?1",
         params![request_id],
         |row| {
@@ -164,8 +166,10 @@ fn stored(db: &LoggingDb, request_id: i64) -> Stored {
                 state: row.get(8)?,
                 questions: row.get(9)?,
                 answers: row.get(10)?,
-                request_body: row.get(11)?,
-                response_body: row.get(12)?,
+                response_model: row.get(11)?,
+                usage: row.get(12)?,
+                request_body: row.get(13)?,
+                response_body: row.get(14)?,
             })
         },
     )
@@ -212,12 +216,20 @@ fn record_then_complete_decision_round_trips_the_row() {
             state: Some(body["state"].to_string()),
             questions: Some(body["questions"].to_string()),
             answers: None,
+            response_model: None,
+            usage: None,
             request_body: raw.as_bytes().to_vec(),
             response_body: None,
         }
     );
 
-    let reply = json!({"id": "dec-1-0", "provider": "alpha", "answers": {"refund": {"noul": 0.8}}});
+    let reply = json!({
+        "id": "dec-1-0",
+        "provider": "alpha",
+        "model": "typesafe/jev-1.14",
+        "answers": {"refund": {"noul": 0.8}},
+        "usage": {"input_tokens": 475, "output_tokens": 74, "cost": 0.00001995}
+    });
     db.complete_decision(
         request_id,
         &DecisionCompletion {
@@ -226,13 +238,16 @@ fn record_then_complete_decision_round_trips_the_row() {
             error: None,
             provider: Some("alpha".to_string()),
             attempts: 1,
+            response_model: text_field(reply.get("model")),
+            usage: json_field(reply.get("usage")),
             answers: Some(reply["answers"].to_string()),
             response_body: reply.to_string().into_bytes(),
         },
     )
     .unwrap();
 
-    // Reply: the request columns are untouched, the reply columns are set.
+    // Reply: the request columns are untouched, the reply columns are set — the
+    // actual model next to the `any` alias, and the reply's usage.
     assert_eq!(
         stored(&db, request_id),
         Stored {
@@ -247,10 +262,52 @@ fn record_then_complete_decision_round_trips_the_row() {
             state: Some(body["state"].to_string()),
             questions: Some(body["questions"].to_string()),
             answers: Some(reply["answers"].to_string()),
+            response_model: Some("typesafe/jev-1.14".to_string()),
+            usage: Some(reply["usage"].to_string()),
             request_body: raw.as_bytes().to_vec(),
             response_body: Some(reply.to_string().into_bytes()),
         }
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn complete_decision_stores_no_reply_metadata_for_a_failed_reply() {
+    let dir = temp_dir("failed_reply");
+    let db = LoggingDb::open(&dir).unwrap();
+    let request_id = db
+        .record_decision(&NewDecision {
+            ts: "2026-11-27T00:00:00+00:00".to_string(),
+            path: "/decisions".to_string(),
+            model: Some("any".to_string()),
+            state: None,
+            questions: None,
+            request_body: b"{}".to_vec(),
+        })
+        .unwrap();
+    let reply = json!({"error": {"code": 503, "message": "upstream unavailable"}});
+    let (answers, error) = reply_fields(&bytes(&reply));
+    let meta = response_meta_json(&bytes(&reply));
+    db.complete_decision(
+        request_id,
+        &DecisionCompletion {
+            status: 503,
+            duration_ms: 7,
+            error,
+            provider: None,
+            attempts: 2,
+            response_model: meta.model,
+            usage: meta.usage,
+            answers,
+            response_body: bytes(&reply),
+        },
+    )
+    .unwrap();
+    let row = stored(&db, request_id);
+    assert_eq!(row.response_model, None);
+    assert_eq!(row.usage, None);
+    assert_eq!(row.error.as_deref(), Some("upstream unavailable"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

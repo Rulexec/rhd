@@ -16,6 +16,9 @@ const request = (id: number, overrides: Partial<RequestSummary> = {}): RequestSu
   durationMs: null,
   error: null,
   hasAssembled: false,
+  responseModel: null,
+  usage: null,
+  cost: null,
   ...overrides
 });
 
@@ -127,6 +130,46 @@ describe('RequestTimeline', () => {
 
     expect(getByText('1234ms')).toBeTruthy();
     expect(getByText('—')).toBeTruthy();
+  });
+
+  it('should show the price the upstream reported, and nothing without one', async () => {
+    const usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, cost: 0.000042 };
+    const requests = [
+      request(1, { cost: 0.000042, usage }),
+      request(2, { cost: 0.0123456789, usage: { prompt_tokens: 1, cost: 0.0123456789 } }),
+      request(3)
+    ];
+
+    const { getByTestId, getAllByTestId } = render(RequestTimeline, { props: { requests } });
+
+    await expand(getByTestId);
+
+    const cells = getAllByTestId('request-cost');
+    expect(cells.map((cell) => cell.textContent?.trim())).toEqual(['$0.000042', '$0.0123', '']);
+    // The reported usage itself is one hover away.
+    expect(cells[0]!.getAttribute('title')).toBe(JSON.stringify(usage));
+    expect(cells[2]!.getAttribute('title')).toBeNull();
+  });
+
+  it('should name the model that answered when it is not the requested one', async () => {
+    const requests = [
+      request(1, { model: 'gpt-4o', responseModel: 'gpt-4o-2024-08-06' }),
+      request(2, { model: 'z-ai/glm-5.3', responseModel: 'z-ai/glm-5.3' }),
+      request(3)
+    ];
+
+    const { getByTestId, getAllByTestId } = render(RequestTimeline, { props: { requests } });
+
+    await expand(getByTestId);
+
+    const cells = getAllByTestId('request-model');
+    expect(cells[0]!.textContent).toContain('gpt-4o');
+    expect(cells[0]!.textContent).toContain('→ gpt-4o-2024-08-06');
+    expect(cells[0]!.getAttribute('title')).toBe('requested gpt-4o, answered by gpt-4o-2024-08-06');
+    // The same model as requested, or none reported: the requested one alone.
+    expect(cells[1]!.textContent).toBe('z-ai/glm-5.3');
+    expect(cells[1]!.getAttribute('title')).toBeNull();
+    expect(cells[2]!.textContent).toBe('z-ai/glm-5.3');
   });
 
   it('should dispatch requestSelect on row click and mark the selected row', async () => {

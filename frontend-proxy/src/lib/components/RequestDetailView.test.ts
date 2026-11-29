@@ -15,7 +15,10 @@ const detail: RequestDetail = {
     status: 200,
     durationMs: 1234,
     error: null,
-    hasAssembled: true
+    hasAssembled: true,
+    responseModel: null,
+    usage: null,
+    cost: null
   },
   requestBody: '{"model":"z-ai/glm-5.3","messages":[]}',
   responseBody: 'data: {"delta":"hi"}\n\ndata: [DONE]\n',
@@ -28,7 +31,7 @@ afterEach(() => {
 
 describe('RequestDetailView', () => {
   it('should render request metadata (id, method, path, status, duration)', () => {
-    const { getByTestId } = render(RequestDetailView, {
+    const { getByTestId, queryByTestId } = render(RequestDetailView, {
       props: { requestDetail: detail, onClose: vi.fn() }
     });
 
@@ -38,6 +41,41 @@ describe('RequestDetailView', () => {
     expect(text).toContain('POST /v1/chat/completions');
     expect(text).toContain('200');
     expect(text).toContain('1234ms');
+    // Nothing reported (nulls): no serving model and no usage line.
+    expect(queryByTestId('request-usage')).toBeNull();
+  });
+
+  it('should name the model that served the request and its usage, when reported', () => {
+    const served: RequestDetail = {
+      ...detail,
+      summary: {
+        ...detail.summary,
+        responseModel: 'z-ai/glm-5.3-20260927',
+        usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, cost: 0.000042 },
+        cost: 0.000042
+      }
+    };
+
+    const { getByTestId } = render(RequestDetailView, {
+      props: { requestDetail: served, onClose: vi.fn() }
+    });
+
+    const usage = getByTestId('request-usage').textContent ?? '';
+    expect(usage).toContain('served by z-ai/glm-5.3-20260927');
+    expect(usage).toContain('12 in · 3 out · $0.000042');
+  });
+
+  it('should show a reported cost without token counts as the price alone', () => {
+    const costOnly: RequestDetail = {
+      ...detail,
+      summary: { ...detail.summary, usage: { cost: 0.5 }, cost: 0.5 }
+    };
+
+    const { getByTestId } = render(RequestDetailView, {
+      props: { requestDetail: costOnly, onClose: vi.fn() }
+    });
+
+    expect(getByTestId('request-usage').textContent?.trim()).toBe('$0.5');
   });
 
   it('should show the pretty-printed request body on the default tab', () => {

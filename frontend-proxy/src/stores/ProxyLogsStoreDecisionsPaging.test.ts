@@ -30,7 +30,10 @@ function decision(id: number): DecisionSummary {
     attempts: 1,
     state: 'charged twice',
     questions: { refund: { type: 'noul', instructions: 'money back?' } },
-    answers: { refund: { type: 'noul', noul: 0.8 } }
+    answers: { refund: { type: 'noul', noul: 0.8 } },
+    responseModel: null,
+    usage: null,
+    cost: null
   };
 }
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import type { RequestSummary } from '../../lib/api/schemas.js';
+  import { formatCost, usageTooltip } from '../../util/usage.js';
   import commonStyles from '../styles/common.module.css';
 
   interface Props {
@@ -43,6 +44,20 @@
       title: `HTTP ${request.status}`
     };
   }
+
+  /**
+   * The model the reply says served the request, when it is not simply the
+   * requested one: a dated version, or what a router / `any` picked behind it.
+   */
+  function actualModel(request: RequestSummary): string | null {
+    const { model, responseModel } = request;
+    return responseModel !== null && responseModel !== model ? responseModel : null;
+  }
+
+  function modelTitle(request: RequestSummary): string | undefined {
+    const actual = actualModel(request);
+    return actual === null ? undefined : `requested ${request.model ?? '—'}, answered by ${actual}`;
+  }
 </script>
 
 <div class="timeline">
@@ -66,6 +81,7 @@
       {#each requests as request (request.id)}
         {@const status = statusView(request)}
         {@const selected = selectedRequestId === request.id}
+        {@const actual = actualModel(request)}
         <li
           class="{commonStyles['list-item']} timeline-row {selected ? commonStyles['active'] : ''}"
           onclick={() => handleRowClick(request.id)}
@@ -76,11 +92,23 @@
           title={status.title}
         >
           <span class="timeline-time {commonStyles['text-muted']}">{formatClock(request.ts)}</span>
-          <span class="timeline-model {commonStyles['truncate']}">{request.model ?? '—'}</span>
+          <span
+            class="timeline-model {commonStyles['truncate']}"
+            title={modelTitle(request)}
+            data-testid="request-model"
+          >
+            {request.model ?? '—'}{#if actual !== null}
+              <span class="timeline-model-actual {commonStyles['text-muted']}">→ {actual}</span>
+            {/if}
+          </span>
           {#if request.stream}
             <span class="{commonStyles['tag']} timeline-badge">SSE</span>
           {/if}
           <span class="timeline-status {status.className}">{status.text}</span>
+          <!-- The price the upstream reported for this request; empty without one. -->
+          <span class="timeline-cost" title={usageTooltip(request.usage)} data-testid="request-cost">
+            {#if request.cost !== null}{formatCost(request.cost)}{/if}
+          </span>
           <span class="timeline-duration {commonStyles['text-muted']}">
             {request.durationMs === null ? '—' : `${request.durationMs}ms`}
           </span>
@@ -160,6 +188,19 @@
 
   .st-pending {
     color: var(--color-warning);
+  }
+
+  .timeline-model-actual {
+    font-weight: 500;
+    color: var(--color-text);
+  }
+
+  /* Right-aligned like the duration, so the prices of a list line up. */
+  .timeline-cost {
+    min-width: 68px;
+    white-space: nowrap;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .timeline-duration {

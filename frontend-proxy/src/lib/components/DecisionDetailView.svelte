@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { DecisionDetail } from '../../lib/api/schemas.js';
+  import { formatUsage } from '../../util/usage.js';
   import RawBodyView from './RawBodyView.svelte';
   import commonStyles from '../styles/common.module.css';
 
@@ -9,6 +10,10 @@
   }
 
   let { decisionDetail, onClose }: Props = $props();
+
+  // What the reply said about itself, shown only when it reported it.
+  let servedBy = $derived(decisionDetail.summary.responseModel);
+  let usageText = $derived(formatUsage(decisionDetail.summary.usage, decisionDetail.summary.cost));
 </script>
 
 <div class="decision-detail" data-testid="decision-detail">
@@ -22,6 +27,12 @@
         {#if decisionDetail.summary.provider} · {decisionDetail.summary.provider}{/if}
         {#if decisionDetail.summary.error}
           · <span class={commonStyles['text-error']}>{decisionDetail.summary.error}</span>
+        {/if}
+        {#if servedBy !== null}
+          · served by <span class="served-model">{servedBy}</span>
+        {/if}
+        {#if usageText !== null}
+          · <span data-testid="decision-usage">{usageText}</span>
         {/if}
       </span>
     </span>
@@ -72,6 +83,11 @@
   .decision-detail-meta {
     font-size: var(--font-size-xs);
     font-weight: 400;
+  }
+
+  .served-model {
+    color: var(--color-text);
+    font-weight: 600;
   }
 
   .decision-detail-bodies {

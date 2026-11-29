@@ -37,7 +37,10 @@ const requestDetail = (id = 5): RequestDetail => ({
     status: 200,
     durationMs: 42,
     error: null,
-    hasAssembled: true
+    hasAssembled: true,
+    responseModel: null,
+    usage: null,
+    cost: null
   },
   requestBody: '{"model":"test-model"}',
   responseBody: null,
