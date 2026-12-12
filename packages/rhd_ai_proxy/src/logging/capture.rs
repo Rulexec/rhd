@@ -196,6 +196,7 @@ async fn finish_logging(
                 response_assembled: assembled,
                 response_model: meta.model,
                 usage: meta.usage,
+                response_meta: meta.extra,
             },
         )
     })
@@ -261,14 +262,11 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(title, "hello");
-        let (requests, stored_body): (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT COUNT(*), (SELECT request_body FROM raw LIMIT 1) FROM requests",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let requests: i64 = conn
+            .query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
             .unwrap();
         assert_eq!(requests, 1);
+        let stored_body = crate::logging::db::read_raw_request_body(&conn, ctx.request_id).unwrap();
         assert_eq!(stored_body, raw);
         let history_rows: i64 = conn
             .query_row(

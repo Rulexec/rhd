@@ -8,7 +8,8 @@ import {
   DECISIONS_PAGE_SIZE,
   DecisionsResponseSchema
 } from '../lib/api/schemas.js';
-import { createFixtureDb, type FixtureDb } from './fixture.js';
+import { createFixtureDb, putFixtureBlob, type FixtureDb } from './fixture.js';
+import { encodeRawTemplate } from './codec.js';
 import { listDecisions } from './queries.js';
 import { createApiMiddleware, parseDecisionsPage } from './routes.js';
 
@@ -41,13 +42,20 @@ function newFixture(): FixtureDb {
 
 /** Logs `count` completed requests; their ids are 1..count. */
 function seedCompleted(db: Database.Database, count: number): void {
-  const insert = db.prepare(
-    `INSERT INTO decision_requests (ts, path, status, provider, attempts, state, request_body)
-     VALUES ('2026-11-27T10:00:00+00:00', '/decisions', 200, 'alpha', 1, ?, ?)`
+  const stateBlobId = putFixtureBlob(db, JSON.stringify('charged twice'));
+  const rawReq = encodeRawTemplate(Buffer.from('{"model":"any"}', 'utf-8'));
+  const insertReq = db.prepare(
+    `INSERT INTO decision_requests (ts, path, status, provider, attempts, state_blob_id)
+     VALUES ('2026-11-27T10:00:00+00:00', '/decisions', 200, 'alpha', 1, ?)`
+  );
+  const insertRaw = db.prepare(
+    `INSERT INTO decision_raw (decision_id, request_codec, request_template)
+     VALUES (?, ?, ?)`
   );
   db.transaction(() => {
     for (let i = 0; i < count; i++) {
-      insert.run('charged twice', '{"model":"any"}');
+      const id = Number(insertReq.run(stateBlobId).lastInsertRowid);
+      insertRaw.run(id, rawReq.codec, rawReq.template);
     }
   })();
 }

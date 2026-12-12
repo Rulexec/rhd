@@ -10,18 +10,18 @@ export const DB_FILE_NAME = 'chats.sqlite3';
  * packages/rhd_ai_proxy/src/logging/schema.rs — the viewer must not depend on the
  * Rust crate). Databases stamped with any other version are rejected at open.
  */
-export const EXPECTED_LOGGING_SCHEMA_VERSION = 4;
+export const EXPECTED_LOGGING_SCHEMA_VERSION = 5;
 
 /** How long queries wait on the database lock before failing (concurrent proxy writers). */
 const BUSY_TIMEOUT_MS = 5000;
 
 /**
  * The remedy for a database this viewer cannot open. Three cases, matching the
- * proxy: it upgrades a stamped older database in place when it starts, it
- * rejects an unversioned file (from before versioning) like this viewer does,
- * and a newer file can only be read by a newer viewer.
+ * proxy: an unversioned file (from before versioning) must be deleted or moved,
+ * a stamped pre-v5 database (v2–v4) is migrated offline with `rhd_ai_proxy
+ * migrate`, and a newer file can only be read by a newer viewer.
  */
-function schemaVersionRemedy(version: unknown): string {
+function schemaVersionRemedy(version: unknown, dbFile: string): string {
   if (typeof version === 'number' && version === 0) {
     return (
       `The database predates schema versioning and rhd_ai_proxy rejects it too: ` +
@@ -29,7 +29,10 @@ function schemaVersionRemedy(version: unknown): string {
     );
   }
   if (typeof version === 'number' && version < EXPECTED_LOGGING_SCHEMA_VERSION) {
-    return `Start rhd_ai_proxy once with a current build — it upgrades an older database in place.`;
+    return (
+      `Stop rhd_ai_proxy and run \`rhd_ai_proxy migrate ${dbFile}\` to migrate it ` +
+      `to schema version ${EXPECTED_LOGGING_SCHEMA_VERSION}.`
+    );
   }
   return `The database was written by a newer rhd_ai_proxy: update this viewer. Do not delete the file.`;
 }
@@ -64,7 +67,7 @@ export function openLogsDb(logsDir: string): LogsDb {
     raw.close();
     throw new Error(
       `logging database at ${dbFile} has schema version ${version}, but this viewer ` +
-        `understands version ${EXPECTED_LOGGING_SCHEMA_VERSION}. ${schemaVersionRemedy(version)}`
+        `understands version ${EXPECTED_LOGGING_SCHEMA_VERSION}. ${schemaVersionRemedy(version, dbFile)}`
     );
   }
   return { raw };

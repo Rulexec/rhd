@@ -10,7 +10,13 @@ import {
   DecisionsResponseSchema
 } from '../lib/api/schemas.js';
 import type { DecisionsPage } from '../lib/api/schemas.js';
-import { createFixtureDb, seedDecision, type FixtureDb, type SeedDecision } from './fixture.js';
+import {
+  createFixtureDb,
+  putFixtureBlob,
+  seedDecision,
+  type FixtureDb,
+  type SeedDecision
+} from './fixture.js';
 import { getDecisionDetail, listDecisions } from './queries.js';
 import { createApiMiddleware, matchApiRoute } from './routes.js';
 
@@ -242,11 +248,13 @@ describe('listDecisions', () => {
     });
   });
 
-  it('passes a corrupt JSON column through as raw text instead of throwing', () => {
+  it('passes a corrupt JSON blob through as raw text instead of throwing', () => {
     const fixture = newFixture();
     seedDecision(fixture.db, completed());
-    // A row the proxy could never write (defensive path only).
-    fixture.db.prepare('UPDATE decision_requests SET state = ?, questions = NULL').run('not json');
+    const corruptId = putFixtureBlob(fixture.db, 'not json');
+    fixture.db
+      .prepare('UPDATE decision_requests SET state_blob_id = ?, questions_blob_id = NULL')
+      .run(corruptId);
 
     const decision = listDecisions(fixture.db, FIRST_PAGE).decisions[0]!;
     expect(decision.state).toBe('not json');

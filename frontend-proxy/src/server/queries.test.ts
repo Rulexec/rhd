@@ -1,7 +1,14 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from 'vitest';
 import type Database from 'better-sqlite3';
-import { createFixtureDb, seedChat, seedMessages, seedRequest, type FixtureDb } from './fixture.js';
+import {
+  createFixtureDb,
+  putFixtureBlob,
+  seedChat,
+  seedMessages,
+  seedRequest,
+  type FixtureDb
+} from './fixture.js';
 import {
   buildConversation,
   getChatDetail,
@@ -413,17 +420,18 @@ describe('buildConversation', () => {
     seedMessages(fixture.db, chatId, requestId, [
       { message: { role: 'user', content: 'fine' } }
     ]);
-    // Simulate a row the proxy could never write (defensive path only).
+    // Simulate a row with a non-JSON blob payload (defensive path only).
+    const corruptBlobId = putFixtureBlob(fixture.db, 'not json');
     fixture.db
       .prepare(
         `INSERT INTO messages
-           (chat_id, seq, role, message_json, content, tool_calls, source, request_id)
-         VALUES (?, 1, 'assistant', '{}', 'not json', 'also not json', 'response', ?)`
+           (chat_id, seq, role, canonical_hash, blob_id, source, request_id)
+         VALUES (?, 1, 'assistant', X'00', ?, 'response', ?)`
       )
-      .run(chatId, requestId);
+      .run(chatId, corruptBlobId, requestId);
 
     const turns = buildConversation(fixture.db, chatId);
-    expect(turns[1]!).toMatchObject({ role: 'assistant', content: 'not json' });
+    expect(turns[1]!).toMatchObject({ role: 'assistant', content: 'not json', toolCalls: null });
   });
 
   it('returns an empty conversation for a chat without requests', () => {
@@ -450,7 +458,14 @@ describe('getRequestDetail', () => {
       durationMs: 999,
       responseAssembled: '{"role":"assistant","content":"Hi"}',
       responseModel: 'z-ai/glm-5.3-20260927',
-      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6, cost: 0.00001 },
+      usage: {
+        prompt_tokens: 5,
+        completion_tokens: 1,
+        total_tokens: 6,
+        prompt_tokens_details: { cached_tokens: 4 },
+        cost: 0.00001
+      },
+      responseMeta: { id: 'gen-1', provider: 'CoreWeave', choice: { finish_reason: 'stop' } },
       requestBody,
       responseBody
     });
@@ -464,14 +479,46 @@ describe('getRequestDetail', () => {
       status: 200,
       durationMs: 999,
       hasAssembled: true,
-      // The detail's summary carries the reply metadata like the list does.
       responseModel: 'z-ai/glm-5.3-20260927',
-      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6, cost: 0.00001 },
+      usage: {
+        prompt_tokens: 5,
+        completion_tokens: 1,
+        total_tokens: 6,
+        prompt_tokens_details: { cached_tokens: 4 },
+        cost: 0.00001
+      },
       cost: 0.00001
     });
     expect(detail.requestBody).toBe(requestBody);
     expect(detail.responseBody).toBe(responseBody);
     expect(detail.responseAssembled).toBe('{"role":"assistant","content":"Hi"}');
+    expect(detail.responseMeta).toEqual({
+      id: 'gen-1',
+      provider: 'CoreWeave',
+      choice: { finish_reason: 'stop' }
+    });
+    expect(detail.responseBodyPruned).toBe(false);
+  });
+
+  it('surfaces responseBodyPruned when raw SSE was pruned while keeping metadata and assembly', () => {
+    const fixture = newFixture();
+    const chatId = seedChat(fixture.db, 'pruned');
+    const requestId = seedRequest(fixture.db, {
+      chatId,
+      stream: true,
+      status: 200,
+      responseAssembled: '{"role":"assistant","content":"done"}',
+      responseMeta: { id: 'gen-old', provider: 'CoreWeave' },
+      requestBody: '{"messages":[]}',
+      responseBody: null,
+      responseBodyPruned: true
+    });
+
+    const detail = getRequestDetail(fixture.db, requestId)!;
+    expect(detail.responseBody).toBeNull();
+    expect(detail.responseBodyPruned).toBe(true);
+    expect(detail.responseAssembled).toBe('{"role":"assistant","content":"done"}');
+    expect(detail.responseMeta).toEqual({ id: 'gen-old', provider: 'CoreWeave' });
   });
 
   it('returns a null response body while the request is in flight', () => {

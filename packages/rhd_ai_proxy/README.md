@@ -334,55 +334,67 @@ Content-only identification has inherent limits:
 
 ### Schema
 
-Schema version 4 (stamped in `PRAGMA user_version`). A database stamped with an older version is
-**upgraded in place** when the proxy opens it: the schema is re-applied, the columns a re-applied
-DDL cannot add to an existing table are added with `ALTER TABLE … ADD COLUMN`, and the new version
-stamped. The DDL is safe to re-apply because every statement is `CREATE … IF NOT EXISTS` — existing
-tables are left alone and only what is missing is created (version 3 added `decision_requests`;
-version 2 had introduced `prefix_hashes.len` and `messages`). Version 4 is the first to extend
-existing tables: it added `response_model` and `usage` to `requests` and `decision_requests`
-(nullable, no default — existing rows read `NULL`). Upgrades are additive only; nothing existing is
-ever altered. Two kinds of database are still rejected at startup: an unversioned file from before
-versioning (v1), which must be deleted or moved to start fresh, and a database written by a newer
-`rhd_ai_proxy`, which needs that newer build — do not delete it.
+Schema version 5 (stamped in `PRAGMA user_version`, with `PRAGMA auto_vacuum = INCREMENTAL` on
+fresh databases). Large JSON payloads are deduplicated across the database into a shared
+content-addressed `blobs` table (`blake3` hash + optional `zstd` compression), and raw request
+bodies are stored as **byte-exact span templates** referencing `blobs` — avoiding O(N²) growth on
+long chats while still reconstructing the original HTTP request bytes verbatim.
 
-Both rejections surface as `Error: Logging(IncompatibleSchema { path, found, expected })`, so the
-direction is the two versions: `found: 0` is an unversioned file, `found` above `expected` a newer
-database, `found` between 1 and 3 is upgraded instead.
+Pre-v5 databases (`user_version` 2–4) are **not** upgraded inline at proxy startup. Stop the proxy
+and migrate in place with:
+
+```sh
+rhd_ai_proxy migrate path/to/proxy-logs
+# or point directly at the SQLite file:
+rhd_ai_proxy migrate path/to/proxy-logs/chats.sqlite3
+```
+
+`migrate` streams sequentially into a sibling temporary file (`chats.sqlite3.migrating`),
+backfills missing `response_model`, `usage`, `response_meta`, and reasoning deltas from stored
+responses before applying 24-hour SSE pruning, verifies row counts, and atomically replaces the
+file under the same name (no backup file is kept). An unversioned v1 file (`user_version = 0`)
+must still be deleted or moved, and a database from a newer build (`user_version > 5`) requires
+that newer build.
 
 | Table | Contents |
 |-------|----------|
+| `blobs` | shared content-addressed store: `id`, `hash` (32-byte `blake3` of uncompressed bytes), `codec` (`0` = raw, `1` = zstd), `data` |
 | `chats` | `id`, `title` (first user message, truncated to 100 chars), `model`, `created_at`, `updated_at` |
 | `prefix_hashes` | `hash` → `chat_id`, `len` (message count the hash covers); a chat's frontier is its `MAX(len)` row |
-| `requests` | one row per logged request: `chat_id`, `ts`, `method`, `path`, `model`, `stream`, `status`, `duration_ms`, `error`, `response_assembled`, `response_model`, `usage` |
-| `raw` | `request_body` (original bytes **before** `extraBody` injection) and `response_body` (full raw response; for streaming, the concatenated SSE bytes) |
-| `messages` | normalized per-chat conversation, one row per message: `seq`, `role`, `message_json` (full canonical message), `content`, `tool_calls`, `tool_call_id`, `name`, `source` (`history`/`response`), `request_id` |
-| `decision_requests` | one row per request served by the Decisions endpoint: `ts`, `path`, `model`, `status`, `duration_ms`, `error`, `provider`, `attempts`, `state`, `questions`, `answers`, `response_model`, `usage`, `request_body`, `response_body` |
+| `requests` | one row per logged request: `chat_id`, `ts`, `method`, `path`, `model`, `stream`, `status`, `duration_ms`, `error`, `response_assembled_blob_id`, `response_model`, `usage`, `response_meta` |
+| `raw` | `request_codec` + `request_template` (binary framing `0x00` raw fallback or `0x01` byte-exact span template over `messages[]` & `tools`), `response_codec` + `response_body` (zstd-compressed; `NULL` while in flight or once pruned), `response_pruned` (`1` once 24h SSE cleanup dropped `response_body`) |
+| `messages` | normalized per-chat conversation, one row per message: `seq`, `role`, `canonical_hash` (32-byte `blake3` used for fast history diffing), `blob_id` (shared with `raw` & assembled replies), `tool_call_id`, `name`, `source` (`history`/`response`), `request_id` |
+| `decision_requests` | one row per request served by the Decisions endpoint: `ts`, `path`, `model`, `status`, `duration_ms`, `error`, `provider`, `attempts`, `state_blob_id`, `questions_blob_id`, `answers`, `response_model`, `usage` |
+| `decision_raw` | `decision_id`, `request_codec` + `request_template` (byte-exact span template over `state` & `questions`), `response_codec` + `response_body` (zstd-compressed) |
 
-`response_assembled` holds the assistant message reconstructed from the exchange: parsed SSE
-deltas (content, tool calls, finish reason) for streams, or `choices[0].message` for JSON
-responses. `NULL` when the response could not be parsed.
+`response_assembled_blob_id` references the assembled assistant message JSON in `blobs`: parsed SSE
+deltas (`content`, `refusal`, `reasoning_content`, `reasoning`, `reasoning_details`, `tool_calls`,
+`finish_reason`) for streams, or `choices[0].message` for JSON responses. `NULL` when the response
+could not be parsed.
 
-`model` is what the client asked for; `response_model` is what the reply says served it — a dated
-version, or the model a router picked — and `usage` is the reply's `usage` object as JSON text
-(token counts, and `cost` where the upstream reports one: OpenRouter adds the credits it charged).
-Both are read from the reply only — for streams out of the chunks, `usage` being the one of the
-last chunk that carries it, before `[DONE]` — and are `NULL` when the reply has neither (a failed
-exchange, an error body). **The proxy never asks for them**: it adds no `usage` or
-`stream_options` to a request. What a reply carries is the upstream's call — OpenRouter includes
-usage in every reply, streams included (its `usage: {include: true}` and
-`stream_options.include_usage` are deprecated no-ops); an upstream that follows OpenAI's convention
-sends it on a stream only when the client set `stream_options.include_usage`.
+`model` is what the client asked for; `response_model` is what the reply says served it; `usage` is
+the reply's `usage` object as JSON text (including `prompt_tokens_details.cached_tokens`,
+`completion_tokens_details`, `cost`, `cost_details`, etc.); and `response_meta` holds all remaining
+non-null top-level fields (`id`, `object`, `created`, `provider`, `service_tier`,
+`system_fingerprint`, …) plus a nested `choice` object for `choices[0]` metadata
+(`finish_reason`, `native_finish_reason`, `logprobs`, …). **The proxy never asks for them**: it
+adds no `usage` or `stream_options` to a request.
 
-The `messages` table mirrors each chat's conversation. Request histories are diff-appended in
-first-seen order (this is how tool **results** — `role=tool` messages — are captured, since they
-only ever appear inside subsequent histories); assembled responses append the assistant turn at
-its own sequence position. The request history is authoritative: when a resent history disagrees
-with stored rows, everything from the divergence point is replaced. `message_json` stores the
-canonical message with top-level `finish_reason` stripped (so SSE-assembled and history-delivered
-forms of the same turn compare equal); the other columns are extracted projections — `tool_calls`
-as a JSON array on assistant turns, `tool_call_id` on tool-result turns — so the tool pipeline is
-queryable without parsing raw bodies.
+### 24-hour SSE retention
+
+While running with `proxy.logging`, `rhd_ai_proxy` spawns a background cleanup task that runs once
+on startup and every **5 hours** thereafter. For streaming completions (`requests.stream = 1`)
+older than **24 hours** (by `requests.ts`, regardless of status or error), `raw.response_body` and
+`raw.response_codec` are cleared to `NULL` with `raw.response_pruned = 1`, followed by
+`PRAGMA incremental_vacuum` to reclaim disk space. All extracted metadata (`response_model`,
+`usage`, `response_meta`, assembled reply, and `messages`) stays intact; non-streaming completions
+(`stream = 0`) and Decisions replies are never pruned.
+
+The `messages` table mirrors each chat's conversation. Request histories are diff-appended by
+comparing `canonical_hash` digests (canonical sorted-key JSON with top-level `finish_reason`
+stripped); assembled responses append the assistant turn at its own sequence position, sharing the
+same `blobs` row. See `memory/proxy-logging-storage.md` for the exact binary template framing and
+decoding recipe.
 
 `status` is `NULL` while a response is still in flight; `error` is set when the proxy itself
 failed to complete the exchange (e.g. upstream unreachable). If the client disconnects
@@ -390,7 +402,9 @@ mid-stream, the exchange is recorded with the bytes received so far.
 
 ### Inspecting
 
-Use any SQLite client, e.g. `sqlite3 proxy-logs/chats.sqlite3`:
+Use [`frontend-proxy`](../../frontend-proxy/README.md) (recommended — transparently decodes `blobs`
+and span templates) or any SQLite client for plain-text metadata queries, e.g.
+`sqlite3 proxy-logs/chats.sqlite3`:
 
 ```sql
 -- List chats, most recently active first
@@ -400,36 +414,11 @@ SELECT id, title, model, updated_at FROM chats ORDER BY updated_at DESC;
 SELECT id, ts, model, stream, status, duration_ms, error
 FROM requests WHERE chat_id = 42 ORDER BY id;
 
--- The chat's conversation with tool calls and results
-SELECT seq, role, content, tool_calls, tool_call_id, source
-FROM messages WHERE chat_id = 42 ORDER BY seq;
-
--- Assistant tool calls with their results, joined
-SELECT a.seq, json_extract(c.value, '$.function.name') AS tool,
-       json_extract(c.value, '$.function.arguments') AS arguments,
-       t.content AS result
-FROM messages a,
-     json_each(a.tool_calls) c
-LEFT JOIN messages t ON t.chat_id = a.chat_id AND t.tool_call_id = json_extract(c.value, '$.id')
-WHERE a.chat_id = 42 AND a.tool_calls IS NOT NULL
-ORDER BY a.seq, c.key;
-
--- What the harness sent in the latest exchange of a chat (raw JSON)
-SELECT request_body FROM raw
-WHERE request_id = (SELECT MAX(id) FROM requests WHERE chat_id = 42);
-
--- Every raw request body of a chat, in order (each carries the full history)
-SELECT r.id, r.ts, raw.request_body
-FROM requests r JOIN raw ON raw.request_id = r.id
-WHERE r.chat_id = 42 ORDER BY r.id;
-
--- The assembled assistant replies of a chat
-SELECT id, response_assembled FROM requests
-WHERE chat_id = 42 AND response_assembled IS NOT NULL ORDER BY id;
-
--- What served each request and what it cost (NULL without a reported usage)
+-- What served each request, cached tokens, provider, and cost
 SELECT id, model, response_model,
+       json_extract(response_meta, '$.provider') AS provider,
        json_extract(usage, '$.prompt_tokens') AS prompt_tokens,
+       json_extract(usage, '$.prompt_tokens_details.cached_tokens') AS cached_tokens,
        json_extract(usage, '$.completion_tokens') AS completion_tokens,
        json_extract(usage, '$.cost') AS cost_usd
 FROM requests WHERE chat_id = 42 ORDER BY id;
@@ -437,9 +426,6 @@ FROM requests WHERE chat_id = 42 ORDER BY id;
 -- Cost of every chat, summed from the replies' reported usage
 SELECT chat_id, COUNT(*) AS requests, SUM(json_extract(usage, '$.cost')) AS cost_usd
 FROM requests GROUP BY chat_id ORDER BY cost_usd DESC;
-
--- The raw streamed bytes of one exchange
-SELECT response_body FROM raw WHERE request_id = 7;
 
 -- Requests that never completed (proxy stopped or upstream failed)
 SELECT * FROM requests WHERE status IS NULL OR error IS NOT NULL;
@@ -485,8 +471,9 @@ There is a small web viewer: [`frontend-proxy`](../../frontend-proxy/README.md).
 
 Notes:
 
-- Every request stores its full raw body, so a chat with *N* turns costs O(N²) storage —
-  fine for a debug tool; delete the database file to reset.
+- Completions and Decisions raw requests use byte-exact span templates backed by the shared
+  zstd-compressed `blobs` pool, keeping storage O(N) instead of O(N²) while preserving exact
+  wire-byte reproduction. Streaming SSE responses are pruned after 24 hours on a 5-hour schedule.
 - Logging is best-effort: database failures are logged via `tracing` and never affect proxied
   requests.
 - Classification, hash registration, request insertion, and history diffing happen in one
@@ -547,11 +534,13 @@ until a streaming response ends, nothing queued without limits). Backoff tests
 (`tests/backoff_tests.rs`) cover the 429 handling (transparent verbatim resend after the
 `retry-after` hint and after the base cooldown, the cooldown shared and doubled by concurrent
 429s, pass-through once the resends are spent, and the unchanged pass-through without
-`rateLimit`). Logging integration tests
-(`tests/logging_tests.rs`) cover chat classification (continuations, retries, sub-chat subsets
-branching into separate chats, edited-history forks), raw + assembled storage for streaming and
-non-streaming responses, tool-call and tool-result persistence to `messages`, upstream failure
-capture, pre-injection request bodies, and the schema-version guard. Decisions tests
+`rateLimit`). Logging integration tests (the `tests/logging_*_tests.rs` files, sharing the
+`tests/logging_support/` harness) cover raw + assembled storage for streaming and non-streaming
+responses, pre-injection request bodies and skipped requests (`logging_tests.rs`), upstream
+failures, timeouts and retry nudge invisibility plus the schema-version guard
+(`logging_failure_tests.rs`), chat classification (continuations, retries, sub-chat subsets
+branching into separate chats, edited-history forks; `logging_classification_tests.rs`), and
+tool-call and tool-result persistence to `messages` (`logging_tools_tests.rs`). Decisions tests
 (`tests/decisions_tests.rs`, `tests/decisions_contract_tests.rs`) cover the provider chain (`any`
 falling back on `4xx`, `5xx`, a timeout, an unreachable provider and a `2xx` without `answers`; the
 remembered `4xx`; `502`/`504` once every provider failed; a specific model never falling back) and
@@ -560,8 +549,8 @@ paths, several configured routes with `405`, and completions still going through
 Decisions logging tests (`tests/decisions_logging_tests.rs`) cover the row a request leaves (its
 fields, both raw bodies, the answering model and usage, a fallback, an exhausted chain, rejections
 with `0` attempts, a request visible while in flight), the isolation between the completions and
-the decisions tables, and the in-place upgrade of a version 2 database (plus the rejection of a
-newer one). Reply-metadata tests (`tests/usage_logging_tests.rs`) cover the reply's `model` and
+the decisions tables, and the schema guard (a version 2 database is rejected until migrated
+offline with `rhd_ai_proxy migrate`, a newer one is rejected). Reply-metadata tests (`tests/usage_logging_tests.rs`) cover the reply's `model` and
 `usage` ending up in the `requests` row for a non-streaming reply and for a stream the client asked
 usage for, a stream without a usage chunk, a failed exchange — and that the forwarded body is the
 client's own (nothing asked for on its behalf).

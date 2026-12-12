@@ -87,6 +87,8 @@ function requestDetail(id: number, overrides: Partial<RequestDetail> = {}): Requ
     requestBody: '{"model":"test-model","messages":[]}',
     responseBody: '{"id":"resp-1"}',
     responseAssembled: '{"role":"assistant","content":"hi"}',
+    responseMeta: null,
+    responseBodyPruned: false,
     ...overrides
   };
 }

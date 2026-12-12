@@ -61,7 +61,6 @@ fn request_fields_treats_missing_null_and_off_shape_fields_as_absent() {
         assert_eq!(fields.state, None, "{body}");
         assert_eq!(fields.questions, None, "{body}");
     }
-    // A non-string model is not a model name.
     let fields = request_fields(&bytes(&json!({"model": 7, "state": "s"})));
     assert_eq!(fields.model, None);
     assert_eq!(fields.state.as_deref(), Some("\"s\""));
@@ -120,13 +119,11 @@ fn reply_fields_reads_nothing_from_a_non_json_reply() {
     for raw in ["not json", "", "[1,2]"] {
         assert_eq!(reply_fields(raw.as_bytes()), (None, None), "{raw:?}");
     }
-    // A `null` answers value reads as absent, like a missing one.
     assert_eq!(reply_fields(&bytes(&json!({"answers": null}))), (None, None));
 }
 
 // ─── record_decision / complete_decision ───
 
-/// Every column of one stored row, so a phase is checked as a whole.
 #[derive(Debug, PartialEq)]
 struct Stored {
     ts: String,
@@ -148,36 +145,80 @@ struct Stored {
 
 fn stored(db: &LoggingDb, request_id: i64) -> Stored {
     let conn = db.conn_for_tests();
-    conn.query_row(
-        "SELECT ts, path, model, status, duration_ms, error, provider, attempts,
-                state, questions, answers, response_model, usage, request_body, response_body
-         FROM decision_requests WHERE id = ?1",
-        params![request_id],
-        |row| {
-            Ok(Stored {
-                ts: row.get(0)?,
-                path: row.get(1)?,
-                model: row.get(2)?,
-                status: row.get(3)?,
-                duration_ms: row.get(4)?,
-                error: row.get(5)?,
-                provider: row.get(6)?,
-                attempts: row.get(7)?,
-                state: row.get(8)?,
-                questions: row.get(9)?,
-                answers: row.get(10)?,
-                response_model: row.get(11)?,
-                usage: row.get(12)?,
-                request_body: row.get(13)?,
-                response_body: row.get(14)?,
-            })
-        },
-    )
-    .unwrap()
+    let (
+        ts,
+        path,
+        model,
+        status,
+        duration_ms,
+        error,
+        provider,
+        attempts,
+        state_blob_id,
+        questions_blob_id,
+        answers,
+        response_model,
+        usage,
+    ): (
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT ts, path, model, status, duration_ms, error, provider, attempts,
+                    state_blob_id, questions_blob_id, answers, response_model, usage
+             FROM decision_requests WHERE id = ?1",
+            params![request_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                ))
+            },
+        )
+        .unwrap();
+    Stored {
+        ts,
+        path,
+        model,
+        status,
+        duration_ms,
+        error,
+        provider,
+        attempts,
+        state: read_optional_blob_text(&conn, state_blob_id).unwrap(),
+        questions: read_optional_blob_text(&conn, questions_blob_id).unwrap(),
+        answers,
+        response_model,
+        usage,
+        request_body: read_decision_request_body(&conn, request_id).unwrap(),
+        response_body: read_decision_response_body(&conn, request_id).unwrap(),
+    }
 }
 
 #[test]
-fn record_then_complete_decision_round_trips_the_row() {
+fn record_then_complete_decision_round_trips_and_deduplicates_questions() {
     let dir = temp_dir("round_trip");
     let db = LoggingDb::open(&dir).unwrap();
     let body = json!({
@@ -201,7 +242,6 @@ fn record_then_complete_decision_round_trips_the_row() {
         .unwrap();
     assert_eq!(request_id, 1);
 
-    // Arrival: the request is there, the reply is not.
     assert_eq!(
         stored(&db, request_id),
         Stored {
@@ -246,8 +286,6 @@ fn record_then_complete_decision_round_trips_the_row() {
     )
     .unwrap();
 
-    // Reply: the request columns are untouched, the reply columns are set — the
-    // actual model next to the `any` alias, and the reply's usage.
     assert_eq!(
         stored(&db, request_id),
         Stored {
@@ -269,6 +307,43 @@ fn record_then_complete_decision_round_trips_the_row() {
         }
     );
 
+    // A second request with different state but identical questions reuses the questions blob.
+    let second = json!({
+        "model": "any",
+        "state": "other state",
+        "questions": body["questions"]
+    });
+    let raw2 = second.to_string();
+    let f2 = request_fields(raw2.as_bytes());
+    let id2 = db
+        .record_decision(&NewDecision {
+            ts: "2026-11-27T00:00:01+00:00".to_string(),
+            path: "/decisions".to_string(),
+            model: f2.model,
+            state: f2.state,
+            questions: f2.questions,
+            request_body: raw2.into_bytes(),
+        })
+        .unwrap();
+    let conn = db.conn_for_tests();
+    let q1: i64 = conn
+        .query_row(
+            "SELECT questions_blob_id FROM decision_requests WHERE id = ?1",
+            params![request_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let q2: i64 = conn
+        .query_row(
+            "SELECT questions_blob_id FROM decision_requests WHERE id = ?1",
+            params![id2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(q1, q2);
+
+    drop(conn);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

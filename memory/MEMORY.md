@@ -88,6 +88,7 @@ Detailed documentation is split into topic-specific files. Read the relevant fil
 | [debugging.md](debugging.md) | When any test fails |
 | [frontend/MEMORY.md](frontend/MEMORY.md) | When working on frontend code, MobX stores, component patterns, or frontend architecture |
 | [frontend/proxy-logs-viewer.md](frontend/proxy-logs-viewer.md) | When working on frontend-proxy, the proxy-logs viewer, its vite middleware SQLite API, or VITE_PROXY_LOGS_PATH |
+| [proxy-logging-storage.md](proxy-logging-storage.md) | When reading, querying, migrating, or modifying `rhd_ai_proxy`'s logging SQLite database (`chats.sqlite3`, schema v5: `blobs`, zstd codecs, byte-exact span templates, 24h SSE pruning) |
 
 ## Token Saving Guidelines
 

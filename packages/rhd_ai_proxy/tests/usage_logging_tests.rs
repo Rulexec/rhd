@@ -233,6 +233,11 @@ async fn logs_the_usage_of_a_stream_the_client_asked_usage_for() {
             Some(usage().to_string())
         )
     );
+    let response_meta: Option<String> = conn
+        .query_row("SELECT response_meta FROM requests", [], |row| row.get(0))
+        .unwrap();
+    let meta_val: Value = serde_json::from_str(&response_meta.unwrap()).unwrap();
+    assert_eq!(meta_val["id"], "chatcmpl-1");
     assert_eq!(
         forwarded(&upstream).await,
         asked,

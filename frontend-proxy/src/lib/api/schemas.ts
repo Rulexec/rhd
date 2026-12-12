@@ -117,12 +117,16 @@ export type ChatDetail = z.infer<typeof ChatDetailSchema>;
 /** GET /api/requests/:id response. */
 export const RequestDetailSchema = z.object({
   summary: RequestSummarySchema,
-  /** Raw request body (pre-injection) as UTF-8 text. */
+  /** Raw request body (pre-injection, byte-exact reconstructed) as UTF-8 text. */
   requestBody: z.string(),
-  /** Raw response body (full SSE bytes for streams) as UTF-8 text; null while in flight. */
+  /** Raw response body (full SSE bytes for streams) as UTF-8 text; null while in flight or once pruned. */
   responseBody: z.string().nullable(),
   /** Assembled assistant message as stored (JSON text), null when unparseable/absent. */
-  responseAssembled: z.string().nullable()
+  responseAssembled: z.string().nullable(),
+  /** Preserved non-message response metadata (id, provider, created, choice finish reasons, ...); null when absent. */
+  responseMeta: z.unknown(),
+  /** True when raw streaming SSE bytes were dropped by 24-hour SSE retention cleanup. */
+  responseBodyPruned: z.boolean()
 });
 export type RequestDetail = z.infer<typeof RequestDetailSchema>;
 

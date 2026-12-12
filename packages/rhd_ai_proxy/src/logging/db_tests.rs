@@ -43,7 +43,6 @@ fn open_creates_versioned_database_and_is_idempotent() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    // Re-open applies schema idempotently.
     LoggingDb::open(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -54,8 +53,13 @@ fn record_request_lifecycle_inserts_then_completes() {
     let db = LoggingDb::open(&dir).unwrap();
 
     let history = messages(&["hello"]);
+    let raw_body = serde_json::to_vec(&json!({
+        "model": "gpt-4o",
+        "messages": history,
+    }))
+    .unwrap();
     let outcome = db
-        .record_request(&new_request(Some("gpt-4o"), b"original-bytes"), &history)
+        .record_request(&new_request(Some("gpt-4o"), &raw_body), &history)
         .unwrap();
     assert!(matches!(
         outcome.classification,
@@ -73,14 +77,8 @@ fn record_request_lifecycle_inserts_then_completes() {
             .unwrap();
         assert_eq!(status, None);
         assert_eq!(error, None);
-        let body: Vec<u8> = conn
-            .query_row(
-                "SELECT request_body FROM raw WHERE request_id = ?1",
-                params![outcome.request_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(body, b"original-bytes");
+        assert_eq!(read_raw_request_body(&conn, outcome.request_id).unwrap(), raw_body);
+        assert_eq!(read_raw_response_body(&conn, outcome.request_id).unwrap(), None);
         let history_rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
@@ -106,80 +104,101 @@ fn record_request_lifecycle_inserts_then_completes() {
             usage: Some(
                 r#"{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}"#.to_string(),
             ),
+            response_meta: Some(r#"{"id":"chatcmpl-1","choice":{"finish_reason":"stop"}}"#.to_string()),
         },
     )
     .unwrap();
 
     {
         let conn = db.conn_for_tests();
-        let (status, duration, assembled, response): (i64, i64, String, Vec<u8>) = conn
+        let (status, duration, response_model, usage, response_meta): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT status, duration_ms, response_assembled,
-                        (SELECT response_body FROM raw WHERE request_id = requests.id)
+                "SELECT status, duration_ms, response_model, usage, response_meta
                  FROM requests WHERE id = ?1",
                 params![outcome.request_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(duration, 42);
-        assert!(assembled.contains("assistant"));
-        assert_eq!(response, b"response-bytes");
-        // The reply's model and usage landed in their own columns.
-        let (response_model, usage): (Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT response_model, usage FROM requests WHERE id = ?1",
-                params![outcome.request_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
         assert_eq!(response_model.as_deref(), Some("gpt-4o-2024-08-06"));
         assert_eq!(
             usage.as_deref(),
             Some(r#"{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}"#)
         );
-        // The assembled response became a response-sourced message row.
-        let (role, source, message_json): (String, String, String) = conn
+        assert_eq!(
+            response_meta.as_deref(),
+            Some(r#"{"id":"chatcmpl-1","choice":{"finish_reason":"stop"}}"#)
+        );
+        let assembled = read_response_assembled(&conn, outcome.request_id)
+            .unwrap()
+            .unwrap();
+        assert!(assembled.contains("assistant"));
+        assert_eq!(
+            read_raw_response_body(&conn, outcome.request_id).unwrap(),
+            Some(b"response-bytes".to_vec())
+        );
+
+        // The assembled response became a response-sourced message row sharing
+        // the exact same blob as `requests.response_assembled_blob_id`.
+        let (role, source, msg_blob_id, req_blob_id): (String, String, i64, i64) = conn
             .query_row(
-                "SELECT role, source, message_json FROM messages
-                 WHERE chat_id = ?1 AND seq = 2",
+                "SELECT m.role, m.source, m.blob_id, r.response_assembled_blob_id
+                 FROM messages m JOIN requests r ON r.id = m.request_id
+                 WHERE m.chat_id = ?1 AND m.seq = 2",
                 params![outcome.chat_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         assert_eq!(role, "assistant");
         assert_eq!(source, "response");
-        assert!(!message_json.contains("finish_reason"));
+        assert_eq!(msg_blob_id, req_blob_id);
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
+fn non_json_raw_body_falls_back_verbatim_and_round_trips() {
+    let dir = temp_dir("raw_fallback");
+    let db = LoggingDb::open(&dir).unwrap();
+    let history = messages(&["hello"]);
+    let outcome = db
+        .record_request(&new_request(Some("gpt-4o"), b"original-bytes"), &history)
+        .unwrap();
+    let conn = db.conn_for_tests();
+    assert_eq!(
+        read_raw_request_body(&conn, outcome.request_id).unwrap(),
+        b"original-bytes"
+    );
+    drop(conn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multiple_handles_share_one_database() {
-    // Two handles on the same file model two proxy processes: writes from one
-    // are visible to the other, and interleaved writes queue instead of failing.
     let dir = temp_dir("shared");
     let first = LoggingDb::open(&dir).unwrap();
     let second = LoggingDb::open(&dir).unwrap();
 
     let history = messages(&["shared chat"]);
+    let body1 = serde_json::to_vec(&json!({"model": "gpt-4o", "messages": history})).unwrap();
     let outcome = first
-        .record_request(&new_request(Some("gpt-4o"), b"body"), &history)
+        .record_request(&new_request(Some("gpt-4o"), &body1), &history)
         .unwrap();
 
-    // The other handle continues the same chat.
     let mut extended = history.clone();
     extended.push(json!({"role": "user", "content": "more"}));
+    let body2 = serde_json::to_vec(&json!({"model": "gpt-4o", "messages": extended})).unwrap();
     let continuation = second
-        .record_request(&new_request(Some("gpt-4o"), b"body2"), &extended)
+        .record_request(&new_request(Some("gpt-4o"), &body2), &extended)
         .unwrap();
     assert_eq!(
         continuation.classification,
@@ -188,7 +207,6 @@ fn multiple_handles_share_one_database() {
         }
     );
 
-    // And the first handle completes it.
     first
         .complete_request(
             continuation.request_id,
@@ -199,9 +217,9 @@ fn multiple_handles_share_one_database() {
                 error: None,
                 response_body: b"ok".to_vec(),
                 response_assembled: None,
-                // No reply metadata: both columns stay NULL.
                 response_model: None,
                 usage: None,
+                response_meta: None,
             },
         )
         .unwrap();
@@ -215,6 +233,11 @@ fn multiple_handles_share_one_database() {
         )
         .unwrap();
     assert_eq!(status, 200);
+    // Shared prefix messages were stored only once in `blobs`: 3 unique messages total.
+    let blob_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blob_count, 3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

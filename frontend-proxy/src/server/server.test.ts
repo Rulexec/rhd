@@ -197,15 +197,13 @@ describe('openLogsDb', () => {
     }
   });
 
-  it('rejects a v2 database and names the in-place upgrade', () => {
+  it('rejects a pre-v5 database and names the offline migrate command', () => {
     const fixture = newFixture();
-    // Shape a v2 database: no decision_requests table, version stamped 2.
-    fixture.db.exec('DROP TABLE decision_requests');
-    fixture.db.pragma('user_version = 2');
+    fixture.db.pragma('user_version = 4');
 
-    expect(() => openLogsDb(fixture.dir)).toThrow(/schema version 2/);
+    expect(() => openLogsDb(fixture.dir)).toThrow(/schema version 4/);
     expect(() => openLogsDb(fixture.dir)).toThrow(fixture.dir);
-    expect(() => openLogsDb(fixture.dir)).toThrow(/upgrades an older database in place/);
+    expect(() => openLogsDb(fixture.dir)).toThrow(/rhd_ai_proxy migrate/);
   });
 
   it('rejects a database stamped with a newer schema version', () => {

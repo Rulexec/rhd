@@ -1,18 +1,16 @@
-//! What a reply says about itself: the model that served the request and its
-//! `usage`. Extracted from the raw reply bytes so it can be stored in its own
-//! columns (`response_model`, `usage`) next to the requested `model`.
+//! What a reply says about itself: the model that served the request, its
+//! `usage`, and all other top-level / choice-level response metadata. Extracted
+//! from the raw reply bytes so it persists in `requests` even after 24-hour SSE
+//! pruning drops `raw.response_body`.
 //!
 //! Nothing is requested from the upstream to make this work: the proxy never
-//! adds `usage` or `stream_options` to a request. What a reply carries is the
-//! upstream's call — OpenRouter includes `usage` in every reply, a final chunk
-//! on streams; an upstream following OpenAI's convention sends it on a stream
-//! only when the client set `stream_options.include_usage`.
+//! adds `usage` or `stream_options` to a request.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::sse::sse_data_payloads;
 
-/// The `model` and `usage` a reply carries, both as the upstream sent them.
+/// The `model`, `usage`, and remaining envelope metadata a reply carries.
 #[derive(Debug, Default, PartialEq)]
 pub struct ResponseMeta {
     /// The reply's `model`: the dated version, or the model a router / `anyModel`
@@ -20,6 +18,12 @@ pub struct ResponseMeta {
     pub model: Option<String>,
     /// The reply's `usage` object as compact JSON text; `None` when absent.
     pub usage: Option<String>,
+    /// All other non-null top-level fields (`id`, `object`, `created`,
+    /// `provider`, `service_tier`, `system_fingerprint`, …) plus a nested
+    /// `choice` object carrying non-null fields of `choices[0]` other than
+    /// `delta` / `message` / `index` (`finish_reason`, `native_finish_reason`,
+    /// `logprobs`, …). `None` when empty.
+    pub extra: Option<String>,
 }
 
 /// A string value; an absent or non-string value reads as absent.
@@ -36,10 +40,46 @@ pub(super) fn json_field(value: Option<&Value>) -> Option<String> {
 }
 
 /// A `usage` value as compact JSON text. Only an object counts: anything else
-/// (absent, `null`, a number or a string) reads as absent, since there is
-/// nothing to read a token count or a cost from.
+/// (absent, `null`, a number or a string) reads as absent.
 fn usage_field(value: Option<&Value>) -> Option<String> {
     json_field(value.filter(|usage| usage.is_object()))
+}
+
+/// Copies non-null top-level metadata keys (excluding `choices`, `model`,
+/// `usage`) and non-null `choices[0]` metadata keys (excluding `delta`,
+/// `message`, `index`) into `top` and `choice` (last non-null value wins).
+fn collect_extra(
+    body: &Map<String, Value>,
+    top: &mut Map<String, Value>,
+    choice: &mut Map<String, Value>,
+) {
+    for (key, value) in body {
+        if !matches!(key.as_str(), "choices" | "model" | "usage") && !value.is_null() {
+            top.insert(key.clone(), value.clone());
+        }
+    }
+    let Some(first_choice) = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for (key, value) in first_choice {
+        if !matches!(key.as_str(), "delta" | "message" | "index") && !value.is_null() {
+            choice.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Builds the compact JSON string for [`ResponseMeta::extra`], or `None` when
+/// no extra metadata was collected.
+fn finalize_extra(mut top: Map<String, Value>, choice: Map<String, Value>) -> Option<String> {
+    if !choice.is_empty() {
+        top.insert("choice".to_string(), Value::Object(choice));
+    }
+    (!top.is_empty()).then(|| Value::Object(top).to_string())
 }
 
 /// [`ResponseMeta`] of a JSON body (a non-streaming completion or a Decisions
@@ -49,31 +89,39 @@ pub fn response_meta_json(raw: &[u8]) -> ResponseMeta {
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(raw) else {
         return ResponseMeta::default();
     };
+    let mut top = Map::new();
+    let mut choice = Map::new();
+    collect_extra(&body, &mut top, &mut choice);
     ResponseMeta {
         model: text_field(body.get("model")),
         usage: usage_field(body.get("usage")),
+        extra: finalize_extra(top, choice),
     }
 }
 
 /// [`ResponseMeta`] of a chat-completions SSE stream (its concatenated bytes).
 ///
 /// `model` is the first one a chunk names; `usage` is the last one a chunk
-/// carries, so a stream that reports it more than once ends with its final
-/// figure. Unparsable chunks are skipped.
+/// carries; `extra` keeps the last non-null value of every other top-level and
+/// `choices[0]` metadata key across all chunks. Unparsable chunks are skipped.
 pub fn response_meta_sse(raw: &[u8]) -> ResponseMeta {
     let text = String::from_utf8_lossy(raw);
     let mut meta = ResponseMeta::default();
+    let mut top = Map::new();
+    let mut choice = Map::new();
     for payload in sse_data_payloads(&text) {
-        let Ok(value) = serde_json::from_str::<Value>(&payload) else {
+        let Ok(Value::Object(body)) = serde_json::from_str::<Value>(&payload) else {
             continue;
         };
         if meta.model.is_none() {
-            meta.model = text_field(value.get("model"));
+            meta.model = text_field(body.get("model"));
         }
-        if let Some(usage) = usage_field(value.get("usage")) {
+        if let Some(usage) = usage_field(body.get("usage")) {
             meta.usage = Some(usage);
         }
+        collect_extra(&body, &mut top, &mut choice);
     }
+    meta.extra = finalize_extra(top, choice);
     meta
 }
 
@@ -85,22 +133,39 @@ mod tests {
     // ─── response_meta_json ───
 
     #[test]
-    fn json_meta_reads_the_model_and_the_usage() {
+    fn json_meta_reads_the_model_usage_and_extra_metadata() {
         let reply = json!({
             "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1797108764,
             "model": "gpt-4o-2024-08-06",
-            "choices": [],
+            "service_tier": "default",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop",
+                "native_finish_reason": "stop"
+            }],
             "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "cost": 0.000042}
         });
         let meta = response_meta_json(reply.to_string().as_bytes());
         assert_eq!(meta.model.as_deref(), Some("gpt-4o-2024-08-06"));
-        // The usage object as serde_json writes it (keys sorted, its own float notation).
         assert_eq!(meta.usage, Some(reply["usage"].to_string()));
+        let extra: Value = serde_json::from_str(&meta.extra.unwrap()).unwrap();
+        assert_eq!(
+            extra,
+            json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1797108764,
+                "service_tier": "default",
+                "choice": {"finish_reason": "stop", "native_finish_reason": "stop"}
+            })
+        );
     }
 
     #[test]
     fn json_meta_keeps_the_decisions_usage_shape() {
-        // OpenRouter's Decisions usage: input/output tokens and the exact cost.
         let usage =
             json!({"input_tokens": 475, "output_tokens": 74, "cost": 0.00001995, "is_byok": false});
         let reply = json!({"model": "typesafe/jev-1.14", "answers": {}, "usage": usage});
@@ -127,7 +192,6 @@ mod tests {
 
     #[test]
     fn json_meta_reads_no_usage_from_one_that_is_not_an_object() {
-        // Nothing readable in a usage of another shape: a count or a string.
         for usage in [json!([1, 2]), json!(15), json!("many")] {
             let reply = json!({"model": "m", "usage": usage});
             let meta = response_meta_json(reply.to_string().as_bytes());
@@ -150,18 +214,35 @@ mod tests {
     // ─── response_meta_sse ───
 
     #[test]
-    fn sse_meta_reads_the_model_and_the_usage_of_the_final_chunk() {
+    fn sse_meta_reads_model_final_usage_and_extra_metadata() {
         let sse = concat!(
-            "data: {\"id\":\"1\",\"model\":\"openrouter/auto\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-            "data: {\"id\":\"1\",\"model\":\"openrouter/auto\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
-            "data: {\"id\":\"1\",\"model\":\"openrouter/auto\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost\":0.00001}}\n\n",
+            "data: {\"id\":\"1\",\"created\":10,\"model\":\"openrouter/auto\",\"provider\":\"CoreWeave\",\"service_tier\":null,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"1\",\"created\":10,\"model\":\"openrouter/auto\",\"provider\":\"CoreWeave\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"created\":10,\"model\":\"openrouter/auto\",\"provider\":\"Other\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"1\",\"created\":10,\"model\":\"openrouter/auto\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":4},\"cost\":0.00001}}\n\n",
             "data: [DONE]\n\n",
         );
         let meta = response_meta_sse(sse.as_bytes());
         assert_eq!(meta.model.as_deref(), Some("openrouter/auto"));
-        let usage =
-            json!({"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6, "cost": 0.00001});
+        let usage = json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 1,
+            "total_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "cost": 0.00001
+        });
         assert_eq!(meta.usage, Some(usage.to_string()));
+        let extra: Value = serde_json::from_str(&meta.extra.unwrap()).unwrap();
+        assert_eq!(
+            extra,
+            json!({
+                "id": "1",
+                "created": 10,
+                "provider": "Other",
+                "service_tier": "scale",
+                "choice": {"finish_reason": "stop", "native_finish_reason": "stop"}
+            })
+        );
     }
 
     #[test]
@@ -178,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn sse_meta_without_a_usage_chunk_has_no_usage() {
+    fn sse_meta_without_a_usage_chunk_has_no_usage_or_extra() {
         let sse = concat!(
             "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
             "data: [DONE]\n\n",
@@ -186,6 +267,7 @@ mod tests {
         let meta = response_meta_sse(sse.as_bytes());
         assert_eq!(meta.model.as_deref(), Some("m"));
         assert_eq!(meta.usage, None);
+        assert_eq!(meta.extra, None);
     }
 
     #[test]

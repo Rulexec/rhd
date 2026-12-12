@@ -11,7 +11,7 @@
 
   let { requestDetail, onClose }: Props = $props();
 
-  type Tab = 'assembled' | 'request' | 'response';
+  type Tab = 'assembled' | 'request' | 'response' | 'metadata';
   let activeTab: Tab = $state('request');
 
   // What the reply said about itself: the model that served the request and
@@ -20,11 +20,30 @@
   let usageText = $derived(
     formatUsage(requestDetail.summary.usage, requestDetail.summary.cost)
   );
+  let metadataBody = $derived.by(() => {
+    const out: Record<string, unknown> = {};
+    if (requestDetail.summary.responseModel !== null) {
+      out.responseModel = requestDetail.summary.responseModel;
+    }
+    if (requestDetail.summary.usage !== null && requestDetail.summary.usage !== undefined) {
+      out.usage = requestDetail.summary.usage;
+    }
+    if (requestDetail.responseMeta !== null && requestDetail.responseMeta !== undefined) {
+      out.meta = requestDetail.responseMeta;
+    }
+    return Object.keys(out).length === 0 ? null : JSON.stringify(out);
+  });
+  let responseEmptyText = $derived(
+    requestDetail.responseBodyPruned
+      ? '— SSE stream pruned (older than 24h) —'
+      : '— nothing recorded —'
+  );
 
   const tabs: { id: Tab; label: string }[] = [
     { id: 'request', label: 'Raw Request' },
     { id: 'response', label: 'Raw Response' },
-    { id: 'assembled', label: 'Assembled Reply' }
+    { id: 'assembled', label: 'Assembled Reply' },
+    { id: 'metadata', label: 'Metadata' }
   ];
 </script>
 
@@ -78,9 +97,15 @@
     {#if activeTab === 'request'}
       <RawBodyView body={requestDetail.requestBody} label="Request Body — original bytes before extraBody injection" />
     {:else if activeTab === 'response'}
-      <RawBodyView body={requestDetail.responseBody} label="Response Body — raw, SSE bytes verbatim for streams" />
-    {:else}
+      <RawBodyView
+        body={requestDetail.responseBody}
+        label="Response Body — raw, SSE bytes verbatim for streams (kept 24h)"
+        emptyText={responseEmptyText}
+      />
+    {:else if activeTab === 'assembled'}
       <RawBodyView body={requestDetail.responseAssembled} label="Assembled Assistant Message" />
+    {:else}
+      <RawBodyView body={metadataBody} label="Response Metadata — serving model, usage & reply envelope" />
     {/if}
   </div>
 </div>

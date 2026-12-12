@@ -5,9 +5,11 @@
     body: string | null;
     /** Optional heading shown above the body (e.g. "Response Body"). */
     label?: string;
+    /** Placeholder shown when `body` is null. */
+    emptyText?: string;
   }
 
-  let { body, label = '' }: Props = $props();
+  let { body, label = '', emptyText = '— nothing recorded —' }: Props = $props();
 
   /** Pretty-print JSON bodies; leave everything else (SSE text) verbatim. */
   function displayText(value: string): string {
@@ -24,7 +26,7 @@
     <div class="raw-body-label {commonStyles['text-muted']}">{label}</div>
   {/if}
   {#if body === null}
-    <div class="raw-body-empty {commonStyles['text-muted']}">— nothing recorded —</div>
+    <div class="raw-body-empty {commonStyles['text-muted']}">{emptyText}</div>
   {:else}
     <pre class="raw-body-pre">{displayText(body)}</pre>
   {/if}

@@ -12,7 +12,10 @@ use axum::http::StatusCode;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use rhd_ai_proxy::logging::{LoggingDb, LoggingError, SCHEMA_VERSION};
+use rhd_ai_proxy::logging::{
+    migrate_database, read_decision_request_body, read_decision_response_body,
+    read_optional_blob_text, LoggingDb, LoggingError, MigrateOutcome, SCHEMA_VERSION,
+};
 
 use decisions_support::*;
 
@@ -84,27 +87,30 @@ struct Row {
 /// Every `decision_requests` row, oldest first.
 fn rows(conn: &Connection) -> Vec<Row> {
     conn.prepare(
-        "SELECT path, model, status, duration_ms, error, provider, attempts,
-                state, questions, answers, response_model, usage, request_body, response_body
+        "SELECT id, path, model, status, duration_ms, error, provider, attempts,
+                state_blob_id, questions_blob_id, answers, response_model, usage
          FROM decision_requests ORDER BY id",
     )
     .unwrap()
     .query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let state_id: Option<i64> = row.get(8)?;
+        let questions_id: Option<i64> = row.get(9)?;
         Ok(Row {
-            path: row.get(0)?,
-            model: row.get(1)?,
-            status: row.get(2)?,
-            duration_ms: row.get(3)?,
-            error: row.get(4)?,
-            provider: row.get(5)?,
-            attempts: row.get(6)?,
-            state: row.get(7)?,
-            questions: row.get(8)?,
-            answers: row.get(9)?,
-            response_model: row.get(10)?,
-            usage: row.get(11)?,
-            request_body: row.get(12)?,
-            response_body: row.get(13)?,
+            path: row.get(1)?,
+            model: row.get(2)?,
+            status: row.get(3)?,
+            duration_ms: row.get(4)?,
+            error: row.get(5)?,
+            provider: row.get(6)?,
+            attempts: row.get(7)?,
+            state: read_optional_blob_text(conn, state_id).unwrap(),
+            questions: read_optional_blob_text(conn, questions_id).unwrap(),
+            answers: row.get(10)?,
+            response_model: row.get(11)?,
+            usage: row.get(12)?,
+            request_body: read_decision_request_body(conn, id).unwrap(),
+            response_body: read_decision_response_body(conn, id).unwrap(),
         })
     })
     .unwrap()
@@ -302,7 +308,7 @@ async fn completions_and_decisions_requests_stay_in_their_own_tables() {
 }
 
 #[tokio::test]
-async fn a_v2_logging_database_is_upgraded_by_the_proxy_and_a_newer_one_is_rejected() {
+async fn a_v2_logging_database_requires_offline_migrate_and_a_newer_one_is_rejected() {
     let dir = temp_logging_dir("upgrade");
     let db_path = dir.join("chats.sqlite3");
     std::fs::create_dir_all(&dir).unwrap();
@@ -317,7 +323,21 @@ async fn a_v2_logging_database_is_upgraded_by_the_proxy_and_a_newer_one_is_rejec
         conn.pragma_update(None, "user_version", 2).unwrap();
     }
 
-    // Opening the database for logging upgrades it in place.
+    // Opening a pre-v5 database directly fails fast with the migrate command hint.
+    match LoggingDb::open(&dir) {
+        Err(err @ LoggingError::IncompatibleSchema { found: 2, .. }) => {
+            assert!(err.to_string().contains("rhd_ai_proxy migrate"));
+        }
+        Err(other) => panic!("expected IncompatibleSchema, got {other:?}"),
+        Ok(_) => panic!("expected IncompatibleSchema, open succeeded"),
+    }
+
+    // Offline migration upgrades it in place to v5.
+    assert!(matches!(
+        migrate_database(&dir).unwrap(),
+        MigrateOutcome::Migrated(_)
+    ));
+
     let upstream = Upstream::default();
     let addr = spawn_upstream(upstream).await;
     let config = decisions(TIMEOUT_SECS, vec![provider("alpha", "model-a", "/ok")]);
@@ -335,19 +355,9 @@ async fn a_v2_logging_database_is_upgraded_by_the_proxy_and_a_newer_one_is_rejec
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(kept, 1, "the chat row survives the upgrade");
-    // The pre-existing requests table gained the version 4 columns.
-    let added: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('requests')
-             WHERE name IN ('response_model', 'usage')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(added, 2);
+    assert_eq!(kept, 1, "the chat row survives the migration");
 
-    // And the upgraded database accepts a decisions row next to the chat.
+    // And the migrated database accepts a decisions row next to the chat.
     let response = post_decisions(port, &request_body("any")).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM decision_requests"), 1);

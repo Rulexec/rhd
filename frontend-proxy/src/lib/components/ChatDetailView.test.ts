@@ -79,7 +79,9 @@ const requestDetail: RequestDetail = {
   summary: request(11, 'req-model-a'),
   requestBody: '{"model":"req-model-a"}',
   responseBody: null,
-  responseAssembled: null
+  responseAssembled: null,
+  responseMeta: null,
+  responseBodyPruned: false
 };
 
 /**

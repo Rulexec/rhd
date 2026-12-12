@@ -19,6 +19,7 @@ tracing-subscriber = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
 blake3 = { workspace = true }
+zstd = { workspace = true }
 async-stream = "0.3"
 
 [dev-dependencies]

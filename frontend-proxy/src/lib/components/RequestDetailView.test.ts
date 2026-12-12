@@ -22,7 +22,9 @@ const detail: RequestDetail = {
   },
   requestBody: '{"model":"z-ai/glm-5.3","messages":[]}',
   responseBody: 'data: {"delta":"hi"}\n\ndata: [DONE]\n',
-  responseAssembled: '{"role":"assistant","content":"hello"}'
+  responseAssembled: '{"role":"assistant","content":"hello"}',
+  responseMeta: null,
+  responseBodyPruned: false
 };
 
 afterEach(() => {
@@ -110,6 +112,7 @@ describe('RequestDetailView', () => {
     const inFlight: RequestDetail = {
       ...detail,
       responseBody: null,
+      responseBodyPruned: false,
       summary: { ...detail.summary, status: null, durationMs: null, stream: false }
     };
 
@@ -120,6 +123,38 @@ describe('RequestDetailView', () => {
     await fireEvent.click(getByText('Raw Response'));
 
     expect(getByText('— nothing recorded —')).toBeTruthy();
+  });
+
+  it('should show pruned SSE notice and metadata tab with preserved fields', async () => {
+    const pruned: RequestDetail = {
+      ...detail,
+      summary: {
+        ...detail.summary,
+        responseModel: 'glm-5.4',
+        usage: {
+          prompt_tokens: 7466,
+          completion_tokens: 66,
+          total_tokens: 7532,
+          prompt_tokens_details: { cached_tokens: 7424 }
+        }
+      },
+      responseBody: null,
+      responseBodyPruned: true,
+      responseMeta: { id: 'gen-1', provider: 'CoreWeave', choice: { finish_reason: 'stop' } }
+    };
+
+    const { container, getByText } = render(RequestDetailView, {
+      props: { requestDetail: pruned, onClose: vi.fn() }
+    });
+
+    await fireEvent.click(getByText('Raw Response'));
+    expect(getByText('— SSE stream pruned (older than 24h) —')).toBeTruthy();
+
+    await fireEvent.click(getByText('Metadata'));
+    const pre = container.querySelector('.raw-body-pre')?.textContent ?? '';
+    expect(pre).toContain('"cached_tokens": 7424');
+    expect(pre).toContain('"provider": "CoreWeave"');
+    expect(pre).toContain('"responseModel": "glm-5.4"');
   });
 
   it('should call onClose when the close button is clicked', async () => {

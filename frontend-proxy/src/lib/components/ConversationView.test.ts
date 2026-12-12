@@ -44,7 +44,9 @@ const requestDetail = (id = 5): RequestDetail => ({
   },
   requestBody: '{"model":"test-model"}',
   responseBody: null,
-  responseAssembled: null
+  responseAssembled: null,
+  responseMeta: null,
+  responseBodyPruned: false
 });
 
 afterEach(() => {

@@ -88,29 +88,43 @@ packages/rhd_ai_proxy/
 │   │   └── decisions/
 │   │       ├── exchange.rs       # One provider attempt: body rewrite, send, timed body read, header pass-through
 │   │       └── reply.rs          # Client reply: proxy headers, JSON error shape, timing summary; completes the logging row
-│   └── logging/                  # Optional logging into its own SQLite DB (proxy.logging): completions chats + decisions requests
-│       ├── mod.rs                # Module list; re-exports LoggingDb and friends, incl. the decisions logging pair
+│   └── logging/                  # Optional logging into its own SQLite DB (proxy.logging, schema v5): completions chats + decisions requests; see memory/proxy-logging-storage.md
+│       ├── mod.rs                # Module list; re-exports LoggingDb and friends (decisions logging pair, migrate, prune)
+│       ├── schema.rs             # v5 DDL, version stamping, open-time version guard (pre-v5 → `migrate` hint; newer → reject)
+│       ├── schema_tests.rs       # Unit tests for schema.rs (in a sibling file to stay under 400 lines)
+│       ├── blobs.rs              # Shared content-addressed store: blake3 hash, zstd-or-raw codec, put/get with dedup
+│       ├── spans.rs              # Byte-exact JSON span extraction (`messages[]`, `tools`, `state`, `questions`); re-exports template framing
+│       ├── spans_tests.rs        # Unit tests for spans.rs (in a sibling file to stay under 400 lines)
+│       ├── template.rs           # Binary template framing (`0x00` raw fallback, `0x01` span template): encode + byte-exact decode
+│       ├── db.rs                 # LoggingDb: connections, record_request/complete_request, v5 read helpers (read_raw_*, read_response_assembled)
+│       ├── db_tests.rs           # Unit tests for db.rs (in a sibling file to stay under 400 lines)
 │       ├── capture.rs            # Request lifecycle: record on arrival, tee the stream, persist at the end
 │       ├── chat_match.rs         # Chat identity: canonical message forms, rolling prefix hashes
 │       ├── classify.rs           # Frontier-based classification: retry, continuation, branch, new chat
-│       ├── messages.rs           # Normalized `messages` rows for a chat's conversation
-│       ├── sse.rs                # Assembling assistant messages from SSE responses
-│       ├── decisions.rs          # Decisions logging: `decision_requests` row on arrival, completed with the reply
+│       ├── messages.rs           # Normalized `messages` rows for a chat's conversation (payload in `blobs`, compared by `canonical_hash`)
+│       ├── sse.rs                # Assembling assistant messages (content, tool calls, reasoning deltas) from SSE responses
+│       ├── response_meta.rs      # What a reply says about itself: `model`, `usage`, and the `response_meta` envelope, from JSON or SSE
+│       ├── decisions.rs          # Decisions logging: `decision_requests` + `decision_raw` rows, completed with the reply
 │       ├── decisions_tests.rs    # Unit tests for decisions.rs (in a sibling file to stay under 400 lines)
-│       ├── response_meta.rs      # What a reply says about itself: its `model` and `usage`, read from a JSON body or an SSE stream
-│       ├── schema.rs             # DDL, schema version stamping, in-place upgrade of a stamped older version, open-time version guard
-│       ├── schema_tests.rs       # Unit tests for schema.rs (v3/v2 upgrade shapes; in a sibling file to stay under 400 lines)
-│       ├── db.rs                 # LoggingDb: connections, record_request transaction, queries
-│       └── db_tests.rs           # Unit tests for db.rs (in a sibling file to stay under 400 lines)
+│       ├── prune.rs              # 24-hour SSE retention sweep (`response_body` → NULL, `response_pruned = 1`) + 5-hour background task
+│       ├── migrate.rs            # Offline `rhd_ai_proxy migrate`: locking, table-by-table copy, verification, atomic in-place replace
+│       ├── migrate_copy.rs       # Migration copy of chats, prefix hashes, requests + raw, and messages (metadata backfill, SSE pruning)
+│       ├── migrate_decisions.rs  # Migration copy of `decision_requests` → v5 shape
+│       └── migrate_tests.rs      # Unit tests for the migration (in a sibling file to stay under 400 lines)
 ├── tests/
 │   ├── proxy_tests.rs            # E2E: proxy in front of local upstreams
 │   ├── retry_tests.rs            # E2E: proxy.retry (timeout + transparent retry)
 │   ├── queue_tests.rs            # E2E: rate limit and concurrency cap queues
 │   ├── backoff_tests.rs          # E2E: reactive 429 backoff
-│   ├── logging_tests.rs          # E2E: chat logging
+│   ├── logging_tests.rs            # E2E: what a logged completions exchange stores (raw bodies, assembled reply) and skips
+│   ├── logging_failure_tests.rs    # E2E: logging of failed/timed-out/retried exchanges; the unversioned-database guard
+│   ├── logging_classification_tests.rs # E2E: chat grouping (continuation, retry, subset branch, edited fork)
+│   ├── logging_tools_tests.rs      # E2E: tool calls and tool results in `messages`
+│   ├── logging_support/
+│   │   └── mod.rs                # Shared harness for the `logging_*_tests` binaries: local upstreams, a logging proxy, DB polling
 │   ├── decisions_tests.rs        # E2E: provider chain and failover of the Decisions endpoint
 │   ├── decisions_contract_tests.rs # E2E: Decisions client contract (validation, normalization, keys, paths)
-│   ├── decisions_logging_tests.rs  # E2E: the `decision_requests` row a request leaves; v2 → current upgrade
+│   ├── decisions_logging_tests.rs  # E2E: the `decision_requests` row a request leaves; v2 rejection + offline `migrate` upgrade
 │   ├── usage_logging_tests.rs      # E2E: a reply's `model` and `usage` in the `requests` row; nothing asked of the upstream
 │   └── decisions_support/
 │       └── mod.rs                # Shared harness: a scripted upstream and a proxy in front of it (optionally with logging); the v2 schema fixture

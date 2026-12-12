@@ -106,6 +106,11 @@ impl ProxyState {
             decisions,
         })
     }
+
+    /// Returns a shared handle to the logging database, when logging is enabled.
+    pub fn logging_db(&self) -> Option<Arc<LoggingDb>> {
+        self.logging.as_ref().map(Arc::clone)
+    }
 }
 
 /// Router that forwards every method on every path through the proxy, plus a

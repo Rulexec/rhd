@@ -1,40 +1,38 @@
-//! Decisions request logging: one row per request served by the Decisions
-//! endpoint, inserted once the request body has been read and completed with
-//! the reply at the single exit of the handler (`proxy::decisions::reply`).
+//! Decisions request logging (schema v5): one row in `decision_requests` plus
+//! one row in `decision_raw` per request served by the Decisions endpoint.
 //!
-//! Like [`crate::logging::capture`] this is best-effort: the database work runs
-//! on the blocking pool, every failure is reported via `tracing`, and nothing
-//! here ever affects the reply. Bodies are written to the database but never
-//! logged.
+//! Large `state` and `questions` spans are deduplicated into the shared `blobs`
+//! table and referenced both by `decision_requests.{state_blob_id, questions_blob_id}`
+//! and by `decision_raw.request_template` (for 100% byte-exact reconstruction).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
 
+use crate::logging::blobs::{compress, decompress, get_blob, put_blob};
 use crate::logging::db::{now_rfc3339, LoggingDb, LoggingError};
 use crate::logging::response_meta::{json_field, response_meta_json, text_field};
+use crate::logging::spans::{
+    decode_template, encode_raw_fallback, encode_span_template, extract_decision_spans,
+    DecisionSpanKind,
+};
 use crate::timing::ExchangeTimings;
 
 /// A decisions request being logged, from its arrival row to its reply.
 pub struct DecisionLog {
     db: Arc<LoggingDb>,
     request_id: i64,
-    /// Arrival of the request; the reply's `duration_ms` is measured from here.
     started: Instant,
 }
 
-/// A decisions request on arrival: the projected request fields and the body
-/// exactly as received. Persisted by [`LoggingDb::record_decision`].
+/// A decisions request on arrival: projected fields and raw request bytes.
 pub struct NewDecision {
     pub ts: String,
     pub path: String,
-    /// The client's top-level `model` as requested.
     pub model: Option<String>,
-    /// Compact JSON text of the request's `state`; `None` when absent or `null`.
     pub state: Option<String>,
-    /// Compact JSON text of the request's `questions`; `None` when absent or `null`.
     pub questions: Option<String>,
     pub request_body: Vec<u8>,
 }
@@ -43,21 +41,12 @@ pub struct NewDecision {
 pub struct DecisionCompletion {
     pub status: u16,
     pub duration_ms: i64,
-    /// `error.message` of a failed reply; `None` on success.
     pub error: Option<String>,
-    /// The provider that answered; `None` when none did.
     pub provider: Option<String>,
-    /// Providers tried; `0` when the proxy rejected the request.
     pub attempts: u32,
-    /// The `model` named by the reply — the model that served the request when
-    /// the requested one is the `anyModel` alias; `None` without an answer.
     pub response_model: Option<String>,
-    /// The reply's `usage` as compact JSON text (`input_tokens`, `output_tokens`,
-    /// `cost` in the OpenRouter shape); `None` when it carries none.
     pub usage: Option<String>,
-    /// Compact JSON text of the reply's `answers`; `None` when absent or `null`.
     pub answers: Option<String>,
-    /// The JSON reply exactly as sent.
     pub response_body: Vec<u8>,
 }
 
@@ -85,9 +74,7 @@ fn request_fields(raw: &[u8]) -> DecisionFields {
     fields
 }
 
-/// `answers` and `error.message` of a reply body, as compact JSON text and as
-/// text. Anything missing, `null`, of another shape or in a non-JSON body
-/// yields `None`.
+/// `answers` and `error.message` of a reply body.
 fn reply_fields(reply: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(reply) else {
         return (None, None);
@@ -96,8 +83,43 @@ fn reply_fields(reply: &[u8]) -> (Option<String>, Option<String>) {
     (json_field(body.get("answers")), text_field(message))
 }
 
-/// Starts logging a decisions request: inserts its arrival row. Returns `None`
-/// when the insert failed (already reported via `tracing`).
+/// Encodes a decisions request body into `(codec, template, state_blob_id,
+/// questions_blob_id)`. When span extraction succeeds, `state` and `questions`
+/// share the exact blob rows referenced by the byte-exact template.
+pub(crate) fn store_decision_request_blobs(
+    conn: &Connection,
+    raw_body: &[u8],
+    fallback_state: Option<&str>,
+    fallback_questions: Option<&str>,
+) -> Result<(i64, Vec<u8>, Option<i64>, Option<i64>), LoggingError> {
+    if let Some(spans) = extract_decision_spans(raw_body) {
+        let mut resolved = Vec::with_capacity(spans.len());
+        let mut state_blob_id = None;
+        let mut questions_blob_id = None;
+        for sp in spans {
+            let blob_id = put_blob(conn, &raw_body[sp.start..sp.end])?;
+            match sp.kind {
+                DecisionSpanKind::State => state_blob_id = Some(blob_id),
+                DecisionSpanKind::Questions => questions_blob_id = Some(blob_id),
+            }
+            resolved.push((sp.start, sp.end, blob_id));
+        }
+        let (codec, template) = encode_span_template(raw_body, &resolved);
+        return Ok((codec, template, state_blob_id, questions_blob_id));
+    }
+    let (codec, template) = encode_raw_fallback(raw_body);
+    let state_blob_id = match fallback_state {
+        Some(s) => Some(put_blob(conn, s.as_bytes())?),
+        None => None,
+    };
+    let questions_blob_id = match fallback_questions {
+        Some(q) => Some(put_blob(conn, q.as_bytes())?),
+        None => None,
+    };
+    Ok((codec, template, state_blob_id, questions_blob_id))
+}
+
+/// Starts logging a decisions request: inserts its arrival rows.
 pub async fn start_decision_logging(
     db: Arc<LoggingDb>,
     path: &str,
@@ -174,34 +196,42 @@ pub async fn finish_decision_logging(
     }
 }
 
-/// Elapsed duration in fractional milliseconds.
 fn ms(elapsed: Duration) -> f64 {
     elapsed.as_secs_f64() * 1000.0
 }
 
 impl LoggingDb {
-    /// Inserts the arrival row of a decisions request in one transaction: the
-    /// projected request fields and the raw body. `status` stays `NULL` until
-    /// [`complete_decision`](Self::complete_decision). Returns the row id.
+    /// Inserts the arrival rows of a decisions request in one transaction.
     pub fn record_decision(&self, record: &NewDecision) -> Result<i64, LoggingError> {
         let lock_started = Instant::now();
         let mut conn = self.conn.lock().unwrap();
         let lock_wait_ms = ms(lock_started.elapsed());
         let tx_started = Instant::now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (req_codec, req_template, state_blob_id, questions_blob_id) =
+            store_decision_request_blobs(
+                &tx,
+                &record.request_body,
+                record.state.as_deref(),
+                record.questions.as_deref(),
+            )?;
         tx.execute(
-            "INSERT INTO decision_requests (ts, path, model, state, questions, request_body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO decision_requests (ts, path, model, state_blob_id, questions_blob_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 record.ts,
                 record.path,
                 record.model,
-                record.state,
-                record.questions,
-                record.request_body
+                state_blob_id,
+                questions_blob_id
             ],
         )?;
         let request_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO decision_raw (decision_id, request_codec, request_template)
+             VALUES (?1, ?2, ?3)",
+            params![request_id, req_codec, req_template],
+        )?;
         tx.commit()?;
         tracing::debug!(
             op = "record_decision",
@@ -213,14 +243,13 @@ impl LoggingDb {
         Ok(request_id)
     }
 
-    /// Completes the row of a decisions request in one transaction: status,
-    /// timing, the answering provider, the attempts, the reply's `model`, its
-    /// projected `answers` / `error.message` and `usage`, and the raw reply.
+    /// Completes the rows of a decisions request in one transaction.
     pub fn complete_decision(
         &self,
         request_id: i64,
         completion: &DecisionCompletion,
     ) -> Result<(), LoggingError> {
+        let (resp_codec, resp_data) = compress(&completion.response_body);
         let lock_started = Instant::now();
         let mut conn = self.conn.lock().unwrap();
         let lock_wait_ms = ms(lock_started.elapsed());
@@ -229,7 +258,7 @@ impl LoggingDb {
         tx.execute(
             "UPDATE decision_requests
              SET status = ?2, duration_ms = ?3, error = ?4, provider = ?5, attempts = ?6,
-                 answers = ?7, response_body = ?8, response_model = ?9, usage = ?10
+                 answers = ?7, response_model = ?8, usage = ?9
              WHERE id = ?1",
             params![
                 request_id,
@@ -239,10 +268,15 @@ impl LoggingDb {
                 completion.provider,
                 i64::from(completion.attempts),
                 completion.answers,
-                completion.response_body,
                 completion.response_model,
                 completion.usage
             ],
+        )?;
+        tx.execute(
+            "UPDATE decision_raw
+             SET response_codec = ?2, response_body = ?3
+             WHERE decision_id = ?1",
+            params![request_id, resp_codec, resp_data],
         )?;
         tx.commit()?;
         tracing::debug!(
@@ -253,6 +287,46 @@ impl LoggingDb {
             "logging db write"
         );
         Ok(())
+    }
+}
+
+/// Reconstructs the exact original HTTP request bytes for a decisions request.
+pub fn read_decision_request_body(
+    conn: &Connection,
+    decision_id: i64,
+) -> Result<Vec<u8>, LoggingError> {
+    let (codec, template): (i64, Vec<u8>) = conn.query_row(
+        "SELECT request_codec, request_template FROM decision_raw WHERE decision_id = ?1",
+        params![decision_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    decode_template(conn, codec, &template)
+}
+
+/// Decompresses the stored raw response bytes for a decisions request.
+pub fn read_decision_response_body(
+    conn: &Connection,
+    decision_id: i64,
+) -> Result<Option<Vec<u8>>, LoggingError> {
+    let (codec, data): (Option<i64>, Option<Vec<u8>>) = conn.query_row(
+        "SELECT response_codec, response_body FROM decision_raw WHERE decision_id = ?1",
+        params![decision_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    match (codec, data) {
+        (Some(codec), Some(bytes)) => Ok(Some(decompress(codec, &bytes)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Reads an optional `blobs.id` reference as UTF-8 text.
+pub fn read_optional_blob_text(
+    conn: &Connection,
+    blob_id: Option<i64>,
+) -> Result<Option<String>, LoggingError> {
+    match blob_id {
+        Some(id) => Ok(Some(String::from_utf8_lossy(&get_blob(conn, id)?).into_owned())),
+        None => Ok(None),
     }
 }
 

@@ -10,6 +10,7 @@ import type {
   RequestDetail,
   RequestSummary
 } from '../lib/api/schemas.js';
+import { decodeTemplate, decompressBlob, loadBlobsMap } from './codec.js';
 
 /**
  * All SQL lives here. READ-ONLY BY CONSTRUCTION: every statement is a SELECT —
@@ -42,12 +43,16 @@ interface RequestRow {
 }
 
 interface RequestDetailRow extends RequestRow {
-  request_body: Uint8Array;
+  response_assembled_blob_id: number | null;
+  response_meta: string | null;
+  request_codec: number;
+  request_template: Uint8Array;
+  response_codec: number | null;
   response_body: Uint8Array | null;
-  response_assembled: string | null;
+  response_pruned: number;
 }
 
-/** One `decision_requests` row without the raw bodies. */
+/** One `decision_requests` row (schema v5: state/questions reference `blobs`). */
 interface DecisionRow {
   id: number;
   ts: string;
@@ -58,22 +63,23 @@ interface DecisionRow {
   error: string | null;
   provider: string | null;
   attempts: number | null;
-  state: string | null;
-  questions: string | null;
+  state_blob_id: number | null;
+  questions_blob_id: number | null;
   answers: string | null;
   response_model: string | null;
   usage: string | null;
 }
 
 interface DecisionDetailRow extends DecisionRow {
-  request_body: Uint8Array;
+  request_codec: number;
+  request_template: Uint8Array;
+  response_codec: number | null;
   response_body: Uint8Array | null;
 }
 
-/** The summary columns of a decisions request, without its raw bodies. */
 const DECISION_SUMMARY_COLUMNS = `
-  id, ts, path, model, status, duration_ms, error, provider, attempts, state, questions, answers,
-  response_model, usage
+  id, ts, path, model, status, duration_ms, error, provider, attempts,
+  state_blob_id, questions_blob_id, answers, response_model, usage
 `;
 
 function toChatSummary(row: ChatRow): ChatSummary {
@@ -104,11 +110,17 @@ function toRequestSummary(row: RequestRow): RequestSummary {
   };
 }
 
-function blobToText(bytes: Uint8Array | null): string | null {
-  return bytes === null ? null : Buffer.from(bytes).toString('utf-8');
+function decodeOptionalBody(codec: number | null, data: Uint8Array | null): string | null {
+  if (codec === null || data === null) {
+    return null;
+  }
+  return decompressBlob(codec, data).toString('utf-8');
 }
 
-function toDecisionSummary(row: DecisionRow): DecisionSummary {
+function toDecisionSummary(
+  row: DecisionRow,
+  parsedBlobs: Map<number, unknown>
+): DecisionSummary {
   return {
     id: row.id,
     ts: row.ts,
@@ -119,8 +131,9 @@ function toDecisionSummary(row: DecisionRow): DecisionSummary {
     error: row.error,
     provider: row.provider,
     attempts: row.attempts,
-    state: parseJsonText(row.state),
-    questions: parseJsonText(row.questions),
+    state: row.state_blob_id === null ? null : (parsedBlobs.get(row.state_blob_id) ?? null),
+    questions:
+      row.questions_blob_id === null ? null : (parsedBlobs.get(row.questions_blob_id) ?? null),
     answers: parseJsonText(row.answers),
     ...toReplyMeta(row)
   };
@@ -132,10 +145,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * What the reply said about itself (schema v4): the model it names, its
- * `usage` parsed back into a value, and `usage.cost` as a plain number — the
- * price of the request as the upstream reports it. A missing, non-object or
- * non-numeric cost reads as null; nothing is ever estimated from token counts.
+ * What the reply said about itself: the model it names, its `usage` parsed
+ * back into a value, and `usage.cost` as a plain number — never estimated.
  */
 function toReplyMeta(row: { response_model: string | null; usage: string | null }) {
   const usage = parseJsonText(row.usage);
@@ -144,9 +155,8 @@ function toReplyMeta(row: { response_model: string | null; usage: string | null 
 }
 
 /**
- * Parse a stored JSON-text column back into a value. The proxy always writes
- * valid JSON (serde-produced), but a corrupt row must not take the API down:
- * on parse failure the raw text passes through unchanged.
+ * Parse a stored JSON-text column back into a value. On parse failure the raw
+ * text passes through unchanged so a corrupt row cannot take the API down.
  */
 function parseJsonText(text: string | null): unknown {
   if (text === null) {
@@ -159,15 +169,26 @@ function parseJsonText(text: string | null): unknown {
   }
 }
 
+/** Batch-loads `blobs` by id and parses each unique UTF-8 JSON blob once. */
+function loadParsedBlobs(db: Database.Database, ids: (number | null)[]): Map<number, unknown> {
+  const nonNull = ids.filter((id): id is number => id !== null);
+  const rawBlobs = loadBlobsMap(db, nonNull);
+  const parsed = new Map<number, unknown>();
+  for (const [id, buf] of rawBlobs) {
+    parsed.set(id, parseJsonText(buf.toString('utf-8')));
+  }
+  return parsed;
+}
+
 interface MessageRow {
   seq: number;
   role: string;
-  content: string | null;
-  tool_calls: string | null;
   tool_call_id: string | null;
   name: string | null;
   source: string;
   request_id: number;
+  codec: number;
+  data: Uint8Array;
 }
 
 /** Chat summaries with request counts, most recently active first. */
@@ -191,7 +212,7 @@ export function listRequests(db: Database.Database, chatId: number): RequestSumm
   }
   const stmt = db.prepare(`
     SELECT id, chat_id, ts, method, path, model, stream, status, duration_ms, error,
-           response_assembled IS NOT NULL AS has_assembled, response_model, usage
+           response_assembled_blob_id IS NOT NULL AS has_assembled, response_model, usage
     FROM requests
     WHERE chat_id = ?
     ORDER BY id ASC
@@ -200,33 +221,42 @@ export function listRequests(db: Database.Database, chatId: number): RequestSumm
 }
 
 /**
- * Conversation view of a chat: the normalized `messages` rows in seq order
- * (request histories diff-appended by the proxy, plus assembled responses),
- * followed by a tail state for the latest request when it is still in flight
- * (pending) or failed proxy-side (error). A completed latest request adds no
- * tail — its response row already ends the conversation, and a completion
- * without a parseable assembly stays visible via the timeline drill-down.
+ * Conversation view of a chat: normalized `messages` rows joined with `blobs`
+ * in seq order, followed by a pending/error tail for the latest request.
  */
 export function buildConversation(
   db: Database.Database,
   chatId: number
 ): ConversationTurn[] {
   const rows = db.prepare(`
-    SELECT seq, role, content, tool_calls, tool_call_id, name, source, request_id
-    FROM messages
-    WHERE chat_id = ?
-    ORDER BY seq ASC
+    SELECT m.seq, m.role, m.tool_call_id, m.name, m.source, m.request_id,
+           b.codec, b.data
+    FROM messages m
+    JOIN blobs b ON b.id = m.blob_id
+    WHERE m.chat_id = ?
+    ORDER BY m.seq ASC
   `).all(chatId) as MessageRow[];
 
   const turns: ConversationTurn[] = rows.map((row) => {
-    const toolCalls = parseJsonText(row.tool_calls);
+    const text = decompressBlob(row.codec, row.data).toString('utf-8');
+    const parsed = parseJsonText(text);
+    let content: unknown;
+    let toolCalls: unknown[] | null = null;
+    if (isRecord(parsed)) {
+      content = parsed.content === undefined || parsed.content === null ? null : parsed.content;
+      if (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0) {
+        toolCalls = parsed.tool_calls;
+      }
+    } else {
+      content = parsed;
+    }
     return {
       kind: 'message' as const,
       seq: row.seq,
       role: row.role,
       source: row.source === 'response' ? ('response' as const) : ('history' as const),
-      content: parseJsonText(row.content),
-      toolCalls: Array.isArray(toolCalls) ? toolCalls : null,
+      content,
+      toolCalls,
       toolCallId: row.tool_call_id,
       name: row.name,
       requestId: row.request_id
@@ -263,7 +293,6 @@ export function getChatDetail(db: Database.Database, chatId: number): ChatDetail
     FROM chats c
     WHERE c.id = ?
   `).get(chatId) as ChatRow | undefined;
-  // summaryRow exists because listRequests found the chat.
   return {
     chat: toChatSummary(summaryRow!),
     requests,
@@ -271,13 +300,14 @@ export function getChatDetail(db: Database.Database, chatId: number): ChatDetail
   };
 }
 
-/** Full request detail incl. raw bodies. Null when the request does not exist. */
+/** Full request detail incl. byte-exact reconstructed raw request and decompressed response. */
 export function getRequestDetail(db: Database.Database, requestId: number): RequestDetail | null {
   const row = db.prepare(`
     SELECT r.id, r.chat_id, r.ts, r.method, r.path, r.model, r.stream, r.status,
-           r.duration_ms, r.error, r.response_assembled IS NOT NULL AS has_assembled,
-           r.response_assembled, r.response_model, r.usage,
-           raw.request_body, raw.response_body
+           r.duration_ms, r.error, r.response_assembled_blob_id IS NOT NULL AS has_assembled,
+           r.response_assembled_blob_id, r.response_model, r.usage, r.response_meta,
+           raw.request_codec, raw.request_template,
+           raw.response_codec, raw.response_body, raw.response_pruned
     FROM requests r
     JOIN raw ON raw.request_id = r.id
     WHERE r.id = ?
@@ -286,22 +316,26 @@ export function getRequestDetail(db: Database.Database, requestId: number): Requ
   if (!row) {
     return null;
   }
+  let responseAssembled: string | null = null;
+  if (row.response_assembled_blob_id !== null) {
+    const blobs = loadBlobsMap(db, [row.response_assembled_blob_id]);
+    const buf = blobs.get(row.response_assembled_blob_id);
+    if (buf !== undefined) {
+      responseAssembled = buf.toString('utf-8');
+    }
+  }
   return {
     summary: toRequestSummary(row),
-    requestBody: blobToText(row.request_body)!,
-    responseBody: blobToText(row.response_body),
-    responseAssembled: row.response_assembled
+    requestBody: decodeTemplate(db, row.request_codec, row.request_template).toString('utf-8'),
+    responseBody: decodeOptionalBody(row.response_codec, row.response_body),
+    responseAssembled,
+    responseMeta: parseJsonText(row.response_meta),
+    responseBodyPruned: row.response_pruned === 1
   };
 }
 
-/**
- * One page of logged decisions requests, newest first, without the raw bodies.
- * Keyset paging: `before` lists only rows with a lower id, so requests logged
- * while the user scrolls cannot shift rows between pages. `nextBefore` is the
- * cursor for the next page, null once the list ended.
- */
+/** One page of logged decisions requests, newest first, without the raw bodies. */
 export function listDecisions(db: Database.Database, page: DecisionsPage): DecisionsResponse {
-  // One row more than asked for: it tells whether a next page exists.
   const rows = (
     page.before === null
       ? db.prepare(`
@@ -321,8 +355,12 @@ export function listDecisions(db: Database.Database, page: DecisionsPage): Decis
 
   const hasMore = rows.length > page.limit;
   const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+  const parsedBlobs = loadParsedBlobs(
+    db,
+    pageRows.flatMap((row) => [row.state_blob_id, row.questions_blob_id])
+  );
   return {
-    decisions: pageRows.map((row) => toDecisionSummary(row)),
+    decisions: pageRows.map((row) => toDecisionSummary(row, parsedBlobs)),
     nextBefore: hasMore ? (pageRows.at(-1)?.id ?? null) : null,
     total: countDecisions(db)
   };
@@ -336,22 +374,27 @@ export function countDecisions(db: Database.Database): number {
   return row.total;
 }
 
-/** One decisions request with its raw bodies as UTF-8 text. Null when it does not exist. */
+/** One decisions request with reconstructed raw request and decompressed response. */
 export function getDecisionDetail(db: Database.Database, decisionId: number): DecisionDetail | null {
   const row = db
     .prepare(
-      `SELECT ${DECISION_SUMMARY_COLUMNS}, request_body, response_body
-       FROM decision_requests
-       WHERE id = ?`
+      `SELECT d.id, d.ts, d.path, d.model, d.status, d.duration_ms, d.error, d.provider,
+              d.attempts, d.state_blob_id, d.questions_blob_id, d.answers,
+              d.response_model, d.usage,
+              dr.request_codec, dr.request_template, dr.response_codec, dr.response_body
+       FROM decision_requests d
+       JOIN decision_raw dr ON dr.decision_id = d.id
+       WHERE d.id = ?`
     )
     .get(decisionId) as DecisionDetailRow | undefined;
 
   if (!row) {
     return null;
   }
+  const parsedBlobs = loadParsedBlobs(db, [row.state_blob_id, row.questions_blob_id]);
   return {
-    summary: toDecisionSummary(row),
-    requestBody: blobToText(row.request_body)!,
-    responseBody: blobToText(row.response_body)
+    summary: toDecisionSummary(row, parsedBlobs),
+    requestBody: decodeTemplate(db, row.request_codec, row.request_template).toString('utf-8'),
+    responseBody: decodeOptionalBody(row.response_codec, row.response_body)
   };
 }
